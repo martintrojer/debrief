@@ -420,9 +420,29 @@ Add debrief to its pattern in `~/.tmux.conf`, before TPM's `run` line:
 set -g @vim_navigator_pattern '(\S+/)?g?\.?(view|l?n?vim?x?|fzf|debrief|ramble)(diff)?(-wrapped)?'
 ```
 
-If you bind `ctrl+h/j/k/l` in `~/.config/rex/init.lua` to move between
-rex panes, let them pass through when the foreground process is `debrief`
-(or `ramble`), as you do for `nvim`.
+In rex, bind `ctrl+h/j/k/l` in `~/.config/rex/init.lua` and pass them
+through when debrief (or ramble, nvim, tmux) is in the foreground:
+
+```lua
+local passthrough = { nvim = true, vim = true, tmux = true, debrief = true, ramble = true }
+
+local function navigate(direction)
+	return function(ctx)
+		local p = rex.block.call("com.superlogical.terminal", "process", { block_id = ctx.block_id })
+		local fg = p and p.foreground and p.foreground.name
+		if fg and passthrough[fg] then
+			return false
+		end
+		rex.session.focus_direction({ direction = direction })
+		return true
+	end
+end
+
+rex.bind("ctrl+h", navigate("left"))
+rex.bind("ctrl+j", navigate("down"))
+rex.bind("ctrl+k", navigate("up"))
+rex.bind("ctrl+l", navigate("right"))
+```
 
 ## Following your editor
 

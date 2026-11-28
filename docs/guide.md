@@ -409,9 +409,9 @@ pane, which both unzoom on) is not zoomed back. A tmux window with one
 pane has nothing to zoom.
 
 Which multiplexer: tmux when `$TMUX` and `$TMUX_PANE` are set, rex when
-`$REX_SESSION` and `$REX_BLOCK` are (rex runs from `$REX_BIN_DIR` when
-set, else `$PATH`). With both, as when one runs inside the other,
-`$TERM_PROGRAM` picks the inner one.
+`$REX_BLOCK` is (rex runs from `$REX_BIN_DIR` when set, else `$PATH`).
+With both, as when one runs inside the other, `$TERM_PROGRAM` picks the
+inner one.
 
 vim-tmux-navigator only forwards these keys to panes it thinks run vim.
 Add debrief to its pattern in `~/.tmux.conf`, before TPM's `run` line:
@@ -419,6 +419,10 @@ Add debrief to its pattern in `~/.tmux.conf`, before TPM's `run` line:
 ```tmux
 set -g @vim_navigator_pattern '(\S+/)?g?\.?(view|l?n?vim?x?|fzf|debrief|ramble)(diff)?(-wrapped)?'
 ```
+
+If you bind `ctrl+h/j/k/l` in `~/.config/rex/init.lua` to move between
+rex panes, let them pass through when the foreground process is `debrief`
+(or `ramble`), as you do for `nvim`.
 
 ## Following your editor
 

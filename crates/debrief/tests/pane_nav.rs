@@ -304,7 +304,6 @@ fn inside_rex_edges_move_the_rex_focus() {
     let f = fixture();
     let (app, r) = f.open("", false);
     let mut app = app.with_env(|k| match k {
-        "REX_SESSION" => Some("session:s".into()),
         "REX_BLOCK" => Some("block:b".into()),
         _ => None,
     });
@@ -314,7 +313,7 @@ fn inside_rex_edges_move_the_rex_focus() {
         ctrl(&mut app, c);
         assert_eq!(
             ran(&r),
-            [format!("rex --autostart=false focus -s session:s {dir}")],
+            [format!("rex --autostart=false focus {dir}")],
             "C-{c}"
         );
     }

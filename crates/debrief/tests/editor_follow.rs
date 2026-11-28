@@ -374,7 +374,6 @@ fn a_slow_tmux_is_not_an_error() {
 fn leader_shift_o_in_rex_splits_beside_debriefs_block() {
     let f = fixture();
     let rex: &[(&str, &str)] = &[
-        ("REX_SESSION", "session:s"),
         ("REX_BLOCK", "block:b"),
         ("REX_BIN_DIR", "/Apps/Rex/MacOS"),
         ("VISUAL", "nvim"),
@@ -396,8 +395,6 @@ fn leader_shift_o_in_rex_splits_beside_debriefs_block() {
             "/Apps/Rex/MacOS/rex",
             "--autostart=false",
             "split",
-            "-s",
-            "session:s",
             "-b",
             "block:b",
             "--split=right",

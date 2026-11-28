@@ -23,11 +23,11 @@ pub enum Dir {
 pub enum Mux {
     /// `$TMUX` and `$TMUX_PANE`.
     Tmux { pane: String },
-    /// `$REX_SESSION` and `$REX_BLOCK`; `program` is `$REX_BIN_DIR/rex`
-    /// when set, else `rex` from `$PATH`.
+    /// `$REX_BLOCK` (and optional `$REX_SESSION` on older rex); `program`
+    /// is `$REX_BIN_DIR/rex` when set, else `rex` from `$PATH`.
     Rex {
         program: String,
-        session: String,
+        session: Option<String>,
         block: String,
     },
 }
@@ -42,19 +42,17 @@ impl Mux {
         let tmux = set("TMUX")
             .and(set("TMUX_PANE"))
             .map(|pane| Mux::Tmux { pane });
-        let rex = set("REX_SESSION")
-            .zip(set("REX_BLOCK"))
-            .map(|(session, block)| {
-                let program = set("REX_BIN_DIR").map_or_else(
-                    || "rex".to_string(),
-                    |d| Path::new(&d).join("rex").display().to_string(),
-                );
-                Mux::Rex {
-                    program,
-                    session,
-                    block,
-                }
-            });
+        let rex = set("REX_BLOCK").map(|block| {
+            let program = set("REX_BIN_DIR").map_or_else(
+                || "rex".to_string(),
+                |d| Path::new(&d).join("rex").display().to_string(),
+            );
+            Mux::Rex {
+                program,
+                session: set("REX_SESSION"),
+                block,
+            }
+        });
         match (tmux, rex) {
             (Some(t), Some(r)) => Some(if set("TERM_PROGRAM").as_deref() == Some("rex") {
                 r
@@ -110,7 +108,10 @@ impl Mux {
                     Dir::Up => "up",
                     Dir::Right => "right",
                 };
-                Mux::rex(program, &["focus", "-s", session, dir])
+                match session.as_deref() {
+                    Some(s) => Mux::rex(program, &["focus", "-s", s, dir]),
+                    None => Mux::rex(program, &["focus", dir]),
+                }
             }
         }
     }
@@ -139,17 +140,11 @@ impl Mux {
                 block,
             } => {
                 let cwd = cwd.display().to_string();
-                let args = [
-                    "split",
-                    "-s",
-                    session,
-                    "-b",
-                    block,
-                    "--split=right",
-                    "-c",
-                    &cwd,
-                    "--",
-                ];
+                let mut args = vec!["split"];
+                if let Some(s) = session.as_deref() {
+                    args.extend(["-s", s]);
+                }
+                args.extend(["-b", block, "--split=right", "-c", &cwd, "--"]);
                 Mux::rex(program, &args)
             }
         };
@@ -168,7 +163,10 @@ impl Mux {
                 .collect(),
             Mux::Rex {
                 program, session, ..
-            } => Mux::rex(program, &["session", "inspect", session, "--json"]),
+            } => match session.as_deref() {
+                Some(s) => Mux::rex(program, &["session", "inspect", s, "--json"]),
+                None => Mux::rex(program, &["session", "inspect", "--json"]),
+            },
         }
     }
 
@@ -204,7 +202,10 @@ impl Mux {
                 block,
             } => {
                 let state = if on { "--on" } else { "--off" };
-                Mux::rex(program, &["zoom", "-s", session, block, state])
+                match session.as_deref() {
+                    Some(s) => Mux::rex(program, &["zoom", "-s", s, block, state]),
+                    None => Mux::rex(program, &["zoom", block, state]),
+                }
             }
         }
     }
@@ -219,10 +220,10 @@ impl Mux {
                 program,
                 session,
                 block,
-            } => Mux::rex(
-                program,
-                &["block", "inspect", "-s", session, block, "--json"],
-            ),
+            } => match session.as_deref() {
+                Some(s) => Mux::rex(program, &["block", "inspect", "-s", s, block, "--json"]),
+                None => Mux::rex(program, &["block", "inspect", block, "--json"]),
+            },
         }
     }
 
@@ -270,10 +271,16 @@ mod tests {
     }
 
     const TMUX: &[(&str, &str)] = &[("TMUX", "/s,1,0"), ("TMUX_PANE", "%3")];
-    const REX: &[(&str, &str)] = &[("REX_SESSION", "session:s"), ("REX_BLOCK", "block:b")];
+    const REX: &[(&str, &str)] = &[("REX_BLOCK", "block:b")];
+    const REX_WITH_SESSION: &[(&str, &str)] =
+        &[("REX_SESSION", "session:s"), ("REX_BLOCK", "block:b")];
 
     fn rex() -> Mux {
         Mux::detect(env(REX)).unwrap()
+    }
+
+    fn rex_with_session() -> Mux {
+        Mux::detect(env(REX_WITH_SESSION)).unwrap()
     }
 
     fn tmux() -> Mux {
@@ -281,13 +288,21 @@ mod tests {
     }
 
     #[test]
-    fn detect_needs_both_variables_of_one() {
+    fn detect_needs_required_variables() {
         assert_eq!(tmux(), Mux::Tmux { pane: "%3".into() });
         assert_eq!(
             rex(),
             Mux::Rex {
                 program: "rex".into(),
-                session: "session:s".into(),
+                session: None,
+                block: "block:b".into(),
+            }
+        );
+        assert_eq!(
+            rex_with_session(),
+            Mux::Rex {
+                program: "rex".into(),
+                session: Some("session:s".into()),
                 block: "block:b".into(),
             }
         );
@@ -297,16 +312,13 @@ mod tests {
             None
         );
         assert_eq!(Mux::detect(env(&[("REX_SESSION", "session:s")])), None);
+        assert_eq!(Mux::detect(env(&[("REX_BLOCK", "")])), None);
         assert_eq!(Mux::detect(env(&[])), None);
     }
 
     #[test]
     fn rex_runs_from_its_bin_dir_when_set() {
-        let m = Mux::detect(env(&[
-            ("REX_SESSION", "s"),
-            ("REX_BLOCK", "b"),
-            ("REX_BIN_DIR", "/A B/MacOS"),
-        ]));
+        let m = Mux::detect(env(&[("REX_BLOCK", "b"), ("REX_BIN_DIR", "/A B/MacOS")]));
         assert!(matches!(m, Some(Mux::Rex { program, .. }) if program == "/A B/MacOS/rex"));
     }
 
@@ -338,6 +350,10 @@ mod tests {
         );
         assert_eq!(
             rex().focus_argv(Dir::Up),
+            ["rex", "--autostart=false", "focus", "up"]
+        );
+        assert_eq!(
+            rex_with_session().focus_argv(Dir::Up),
             ["rex", "--autostart=false", "focus", "-s", "session:s", "up"]
         );
     }
@@ -377,6 +393,21 @@ mod tests {
                 "rex",
                 "--autostart=false",
                 "split",
+                "-b",
+                "block:b",
+                "--split=right",
+                "-c",
+                "/r/#{x}",
+                "--",
+                "/r/a;touch x.md"
+            ]
+        );
+        assert_eq!(
+            rex_with_session().split_argv(Path::new("/r/#{x}"), &one),
+            [
+                "rex",
+                "--autostart=false",
+                "split",
                 "-s",
                 "session:s",
                 "-b",
@@ -407,10 +438,18 @@ mod tests {
 
         assert_eq!(
             rex().zoom_argv(false).join(" "),
-            "rex --autostart=false zoom -s session:s block:b --off"
+            "rex --autostart=false zoom block:b --off"
         );
         assert_eq!(
             rex().zoomed_argv().join(" "),
+            "rex --autostart=false session inspect --json"
+        );
+        assert_eq!(
+            rex_with_session().zoom_argv(false).join(" "),
+            "rex --autostart=false zoom -s session:s block:b --off"
+        );
+        assert_eq!(
+            rex_with_session().zoomed_argv().join(" "),
             "rex --autostart=false session inspect session:s --json"
         );
         let view = |z: &str| {
@@ -434,6 +473,10 @@ mod tests {
         );
         assert_eq!(
             rex().window_argv().join(" "),
+            "rex --autostart=false block inspect block:b --json"
+        );
+        assert_eq!(
+            rex_with_session().window_argv().join(" "),
             "rex --autostart=false block inspect -s session:s block:b --json"
         );
         let out = |w: &str| format!(r#"{{"block":{{"block_id":"block:b","window_id":"{w}"}}}}"#);

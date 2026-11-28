@@ -78,7 +78,7 @@ mod tests {
     fn rex() -> Mux {
         Mux::Rex {
             program: "rex".into(),
-            session: "session:s".into(),
+            session: None,
             block: BLOCK.into(),
         }
     }
@@ -197,7 +197,6 @@ mod tests {
         assert_eq!(wanted(true, env(false)), None);
         assert_eq!(wanted(true, |_: &str| Some(String::new())), None);
         let rex_env = |k: &str| match k {
-            "REX_SESSION" => Some("session:s".to_string()),
             "REX_BLOCK" => Some(BLOCK.to_string()),
             _ => None,
         };

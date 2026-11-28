@@ -66,6 +66,7 @@ jobs:
     needs: build
     runs-on: ubuntu-26.04
     steps:
+      - uses: actions/checkout@v7
       - uses: actions/download-artifact@v8
         with:
           path: dist
@@ -76,8 +77,23 @@ jobs:
           GH_REPO: ${{ github.repository }}
         run: |
           ls -l dist
+          ver="${GITHUB_REF_NAME#v}"
+          notes=""
+          if [ -f CHANGELOG.md ]; then
+            notes=$(awk -v v="$ver" '
+              $0 ~ "^## \\[" v "\\]" { found=1; next }
+              found && /^## \[/ { exit }
+              found && /^\[.*\]: http/ { exit }
+              found { print }
+            ' CHANGELOG.md)
+          fi
           if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
             gh release upload "$GITHUB_REF_NAME" dist/* --clobber
+            if [ -n "$notes" ]; then
+              printf '%s\n' "$notes" | gh release edit "$GITHUB_REF_NAME" --notes-file -
+            fi
+          elif [ -n "$notes" ]; then
+            printf '%s\n' "$notes" | gh release create "$GITHUB_REF_NAME" dist/* --title "$GITHUB_REF_NAME" --notes-file -
           else
             gh release create "$GITHUB_REF_NAME" dist/* --title "$GITHUB_REF_NAME" --generate-notes
           fi

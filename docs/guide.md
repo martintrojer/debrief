@@ -796,7 +796,9 @@ bash scripts/check.sh   # fmt, clippy -D warnings, tests
 
 CI (`.github/workflows/ci.yml`) runs the same script on Ubuntu 26.04 for
 every push to `main` and every pull request, with jj and tmux installed so
-the jj and end-to-end tests run.
+the jj and end-to-end tests run. A separate Nix workflow
+(`.github/workflows/nix.yml`) runs `nix flake check` (building and testing
+`debrief` and `debrief-debug`) and checks `flake.nix` formatting.
 
 ## Releases
 

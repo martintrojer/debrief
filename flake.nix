@@ -24,7 +24,6 @@
             root = ./.;
             fileset = lib.fileset.unions [
               ./crates
-              ./docs
               ./scripts
               ./Cargo.toml
               ./Cargo.lock

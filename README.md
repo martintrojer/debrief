@@ -54,9 +54,17 @@ cargo install debrief
 
 Prebuilt binaries for macOS (Apple silicon) and Linux (x86_64, aarch64)
 are on the [releases page](https://github.com/martintrojer/debrief/releases), or with
-[mise](https://mise.jdx.dev): `mise use -g github:martintrojer/debrief`, or with Nix:
-`nix profile install github:martintrojer/debrief`. From a checkout:
-`cargo install --path crates/debrief`.
+[mise](https://mise.jdx.dev): `mise use -g github:martintrojer/debrief`. From a
+checkout: `cargo install --path crates/debrief`.
+
+With Nix (use `github:martintrojer/debrief/vVERSION` to pin a release):
+
+```sh
+nix profile install github:martintrojer/debrief
+```
+
+The flake provides `debrief`, `debrief-debug`, an overlay (`overlays.default`),
+and a dev shell (`nix develop`).
 
 You need `git` or `jj` on `PATH`. The log's session marker is a Nerd Font
 glyph.

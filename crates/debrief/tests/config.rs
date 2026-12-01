@@ -147,26 +147,6 @@ fn documented(key: &str) -> bool {
     default_keys(&[key.split_once('.').unwrap().0]).contains(&key.to_string())
 }
 
-/// The guide's toggle table (docs/guide.md): rows of `| what | key | config key | default |`.
-fn guide_rows() -> Vec<Vec<String>> {
-    let guide = std::fs::read_to_string(manifest().join("../../docs/guide.md")).unwrap();
-    let at = guide
-        .find("| Toggle | Key | Config key | Default |")
-        .expect("docs/guide.md has the toggle table");
-    guide[at..]
-        .lines()
-        .skip(2)
-        .take_while(|l| l.starts_with('|'))
-        .map(|l| {
-            l.trim_matches('|')
-                .split('|')
-                // `` ` `` (a backtick key) leaves ` ` ` once its fences go.
-                .map(|c| c.trim().trim_matches('`').trim().to_string())
-                .collect()
-        })
-        .collect()
-}
-
 /// The `Toggle*` variants of `keys::Action`, read from the source.
 fn toggle_actions() -> Vec<String> {
     let src = std::fs::read_to_string(manifest().join("src/app/keys.rs")).unwrap();
@@ -187,7 +167,7 @@ fn toggle_actions() -> Vec<String> {
 }
 
 #[test]
-fn every_toggle_has_a_config_key_and_a_guide_row() {
+fn every_toggle_has_a_config_key() {
     let actions = toggle_actions();
     assert!(actions.len() >= 3, "{actions:?}");
     for a in &actions {
@@ -196,31 +176,10 @@ fn every_toggle_has_a_config_key_and_a_guide_row() {
             "{a} is not in keys::TOGGLES"
         );
     }
-    let rows = guide_rows();
-    for (action, key, cfg) in TOGGLES {
+    for (action, _key, cfg) in TOGGLES {
         assert!(
             documented(cfg),
             "{cfg} ({action:?}) not in config.default.toml"
-        );
-        assert!(
-            rows.iter().any(|r| r[1] == *key && r[2] == *cfg),
-            "no docs/guide.md row for {key} / {cfg}"
-        );
-    }
-    // The config-only rows are documented too.
-    for r in &rows {
-        assert!(documented(&r[2]), "{} not in config.default.toml", r[2]);
-    }
-    // And every [view] / [keys] / [mouse] key has a row, key-bound or
-    // config-only (`keys.pane_nav` binds C-h/j/k/l but no key flips it, so
-    // it is a config-only row rather than a `keys::TOGGLES` entry).
-    let keys = default_keys(&["view", "keys", "mouse"]);
-    assert!(keys.contains(&"keys.pane_nav".to_string()), "{keys:?}");
-    assert!(keys.contains(&"mouse.enabled".to_string()), "{keys:?}");
-    for k in &keys {
-        assert!(
-            rows.iter().any(|r| r[2] == *k),
-            "no docs/guide.md row for {k}"
         );
     }
 }

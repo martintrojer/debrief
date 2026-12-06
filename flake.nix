@@ -11,10 +11,6 @@
           lib,
           stdenv,
           rustPlatform,
-          git,
-          jq,
-          jujutsu,
-          tmux,
         }:
         rustPlatform.buildRustPackage {
           pname = "debrief";
@@ -44,20 +40,8 @@
 
           strictDeps = true;
 
-          nativeCheckInputs = [
-            git
-            jq
-            jujutsu
-          ]
-          ++ lib.optional stdenv.hostPlatform.isLinux tmux;
-
-          preCheck = ''
-            export HOME="$(mktemp -d)"
-            export TMUX_TMPDIR="$(mktemp -d)"
-            export TERM=xterm-256color
-            git config --global user.name "nix"
-            git config --global user.email "nix@example.com"
-          '';
+          # Full test suite runs in CI via nix develop.
+          doCheck = false;
 
           meta = {
             description = "Catch up with what the agents committed, and answer back";

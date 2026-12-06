@@ -4,27 +4,30 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
   check:
-    runs-on: ubuntu-26.04
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt, clippy
+      - uses: cachix/install-nix-action@v31
+      - uses: DeterminateSystems/magic-nix-cache-action@main
       - uses: Swatinem/rust-cache@v2
-      - name: Install tmux and jj for the end-to-end tests
-        run: |
-          sudo apt-get update && sudo apt-get install -y tmux
-          curl -fsSL https://github.com/jj-vcs/jj/releases/download/v0.46.0/jj-v0.46.0-x86_64-unknown-linux-musl.tar.gz \
-            | sudo tar -xz -C /usr/local/bin ./jj
-          jj --version
+        with:
+          key: stable-${{ hashFiles('flake.lock') }}
       - name: Identity for test commits
         run: |
           git config --global user.name ci
           git config --global user.email ci@example.com
-      - run: bash scripts/check.sh
+      - run: nix develop -c bash scripts/check.sh
+      - name: Check flake formatting
+        run: nix fmt -- --check flake.nix
+      - name: Build and check the Nix package
+        run: nix flake check --print-build-logs --max-jobs 2 --cores 2

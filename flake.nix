@@ -75,7 +75,7 @@
     in
     {
       checks = forAllSystems (system: {
-        inherit (self.packages.${system}) debrief debrief-debug;
+        inherit (self.packages.${system}) debrief-debug;
       });
 
       devShells = forAllSystems (

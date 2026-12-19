@@ -20,6 +20,14 @@ const POLL: Duration = Duration::from_millis(100);
 
 /// Run the interactive TUI until the user quits.
 pub fn run(mut app: App) -> anyhow::Result<()> {
+    let (tx, rx) = mpsc::channel::<AppEvent>();
+    app.set_sender(tx);
+    run_with(app, rx)
+}
+
+/// [`run`] for an app built with [`App::new_with_sender`]: `rx` is the
+/// receiving end of the channel its sender belongs to.
+pub fn run_with(mut app: App, rx: mpsc::Receiver<AppEvent>) -> anyhow::Result<()> {
     let mouse = capture_wanted(app.config());
     // `[view] tmux_zoom`: zoom before the terminal is set up, so the first
     // draw already has the whole window.
@@ -42,7 +50,7 @@ pub fn run(mut app: App) -> anyhow::Result<()> {
     }));
     let result = input_on(mouse)
         .map_err(anyhow::Error::from)
-        .and_then(|()| event_loop(&mut terminal, &mut app, mouse));
+        .and_then(|()| event_loop(&mut terminal, &mut app, &rx, mouse));
     let _ = input_off(mouse);
     ratatui::restore();
     unzoom(zoom.as_ref());
@@ -84,9 +92,12 @@ fn input_off(mouse: bool) -> std::io::Result<()> {
     capture
 }
 
-fn event_loop(terminal: &mut DefaultTerminal, app: &mut App, mouse: bool) -> anyhow::Result<()> {
-    let (tx, rx) = mpsc::channel::<AppEvent>();
-    app.set_sender(tx);
+fn event_loop(
+    terminal: &mut DefaultTerminal,
+    app: &mut App,
+    rx: &mpsc::Receiver<AppEvent>,
+    mouse: bool,
+) -> anyhow::Result<()> {
     if let Err(e) = app.start_watcher() {
         app.set_status(format!("live reload off: {e:#}"));
     }

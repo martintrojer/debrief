@@ -453,8 +453,12 @@ impl App {
         if request != self.working_request {
             return;
         }
+        let place_on_working = self.startup_working_request.take() == Some(request);
         self.set_working(result);
         self.working_rows();
+        if place_on_working && self.working.is_some() && matches!(self.screen, Screen::Log) {
+            self.cursor = 0;
+        }
         self.session_working_arrived(request);
     }
 

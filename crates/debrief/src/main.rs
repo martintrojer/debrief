@@ -32,8 +32,9 @@ fn main() -> ExitCode {
             }
         };
     }
-    match start(&cli) {
-        Ok(app) => match run::run(app) {
+    let (tx, rx) = std::sync::mpsc::channel();
+    match start(&cli, tx) {
+        Ok(app) => match run::run_with(app, rx) {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {
                 eprintln!("debrief: {e:#}");
@@ -47,7 +48,10 @@ fn main() -> ExitCode {
     }
 }
 
-fn start(cli: &Cli) -> Result<App, StartError> {
+fn start(
+    cli: &Cli,
+    tx: std::sync::mpsc::Sender<debrief::app::AppEvent>,
+) -> Result<App, StartError> {
     let mut opts = cli.start_options(
         debrief_review::cache_dir(),
         debrief::session::state_dir(),
@@ -56,5 +60,5 @@ fn start(cli: &Cli) -> Result<App, StartError> {
     debrief::vcs::set_git_program(&opts.config.vcs.git);
     let vcs = debrief::vcs::open(&cli.path(), cli.open_options()).map_err(|e| open_error(&e))?;
     opts.path = cli.path_filter(vcs.root())?;
-    App::new(vcs, opts).map_err(|e| open_error(&e))
+    App::new_with_sender(vcs, opts, tx).map_err(|e| open_error(&e))
 }

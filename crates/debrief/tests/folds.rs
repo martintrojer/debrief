@@ -1217,3 +1217,111 @@ fn leader_m_keeps_a_path_change_s_hidden_open_commit() {
     keys(&mut app, "]]");
     assert_eq!(open_title(&app), "b2");
 }
+
+/// A [`vcs::Vcs`] counting the reads startup must not make on the UI
+/// thread (`merge_size`, `working_status_in`); the rest goes through.
+struct StartReads {
+    inner: Box<dyn vcs::Vcs>,
+    reads: std::rc::Rc<std::cell::Cell<usize>>,
+}
+
+impl vcs::Vcs for StartReads {
+    fn kind(&self) -> vcs::Kind {
+        self.inner.kind()
+    }
+    fn root(&self) -> &Path {
+        self.inner.root()
+    }
+    fn open_options(&self) -> vcs::OpenOptions {
+        self.inner.open_options()
+    }
+    fn log(&self, revset: Option<&str>, limit: usize) -> anyhow::Result<Vec<CommitInfo>> {
+        self.inner.log(revset, limit)
+    }
+    fn log_in(
+        &self,
+        revset: Option<&str>,
+        path: Option<&str>,
+        limit: usize,
+        spine: bool,
+    ) -> anyhow::Result<Vec<CommitInfo>> {
+        self.inner.log_in(revset, path, limit, spine)
+    }
+    fn spine_flat(&self, revset: Option<&str>) -> anyhow::Result<bool> {
+        self.inner.spine_flat(revset)
+    }
+    fn current_branch(&self) -> anyhow::Result<Option<String>> {
+        self.inner.current_branch()
+    }
+    fn branch_revset(
+        &self,
+        branch: &str,
+        trunk: Option<&str>,
+        with_working_copy: bool,
+    ) -> anyhow::Result<String> {
+        self.inner.branch_revset(branch, trunk, with_working_copy)
+    }
+    fn merge_size(&self, merge: &str) -> anyhow::Result<usize> {
+        self.reads.set(self.reads.get() + 1);
+        self.inner.merge_size(merge)
+    }
+    fn working_status_in(&self, path: Option<&str>) -> anyhow::Result<Option<vcs::WorkingStatus>> {
+        self.reads.set(self.reads.get() + 1);
+        self.inner.working_status_in(path)
+    }
+    fn show(&self, commit: &str, context: vcs::Context) -> anyhow::Result<vcs::CommitDiff> {
+        self.inner.show(commit, context)
+    }
+    fn stat(&self, commit: &str) -> anyhow::Result<vcs::CommitStat> {
+        self.inner.stat(commit)
+    }
+}
+
+#[test]
+fn new_with_sender_reads_sizes_and_working_row_on_workers() {
+    let f = fixture();
+    std::fs::write(f.root.join("scratch.txt"), "x\n").unwrap();
+    let reads = std::rc::Rc::new(std::cell::Cell::new(0));
+    let v = StartReads {
+        inner: vcs::open(&f.root, vcs::OpenOptions::default()).unwrap(),
+        reads: reads.clone(),
+    };
+    let (tx, rx) = mpsc::channel();
+    let mut app = App::new_with_sender(Box::new(v), f.opts(), tx).unwrap();
+    assert_eq!(
+        reads.get(),
+        0,
+        "start read sizes or status on the UI thread"
+    );
+    assert_eq!(summaries(&app), BUBBLES_SPINE);
+    assert!(
+        app.rows()
+            .iter()
+            .all(|r| r.fold.is_none_or(|f| f.size.is_none()))
+    );
+    assert_eq!(app.working_row_index(), None);
+    // One MergeSizes, one WorkingRow, and a first run's bubble mark per
+    // listed merge (4).
+    let mut kinds = settle_events(&mut app, &rx, 6);
+    kinds.sort_unstable();
+    assert_eq!(
+        kinds,
+        [
+            "BubbleLoaded",
+            "BubbleLoaded",
+            "BubbleLoaded",
+            "BubbleLoaded",
+            "MergeSizes",
+            "other"
+        ]
+    );
+    assert_eq!(reads.get(), 0);
+    let size = |s: &str| app.rows()[row(&app, s)].fold.unwrap().size;
+    assert_eq!(size("Octopus x y z"), Some(3));
+    assert_eq!(size("Merge n"), Some(4));
+    // Untouched on a checked-out branch, the cursor starts on the working
+    // row as it would have synchronously (all seen: row 0).
+    assert_eq!(app.branch_name(), Some("main"));
+    assert_eq!(app.working_row_index(), Some(0), "{:?}", summaries(&app));
+    assert_eq!(app.cursor(), 0);
+}

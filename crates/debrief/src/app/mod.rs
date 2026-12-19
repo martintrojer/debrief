@@ -807,19 +807,33 @@ impl App {
         };
         let (kind, root) = (self.vcs.kind(), self.vcs.root().to_path_buf());
         std::thread::spawn(move || {
-            let result = watch::start_all(kind, &root, tx.clone()).map_err(|e| format!("{e:#}"));
-            let _ = tx.send(AppEvent::WatchersStarted(watch::WatchersReady::new(result)));
+            let watchers = watch::start_all(kind, &root, tx.clone());
+            let _ = tx.send(AppEvent::WatchersStarted(watch::WatchersReady::new(
+                watchers,
+            )));
         });
     }
 
     fn watchers_started(&mut self, ready: &watch::WatchersReady) {
-        match ready.take() {
-            Some(Ok(w)) => {
-                self.watcher = Some(w.repo);
-                self.tree_watcher = w.tree;
+        let Some(w) = ready.take() else { return };
+        if w.repo.is_some() {
+            self.watcher = w.repo;
+        }
+        let tree_ready = w.tree.is_some();
+        if tree_ready {
+            self.tree_watcher = w.tree;
+        }
+        if let Some(e) = w.error {
+            self.set_status(format!("live reload off: {e}"));
+        }
+        // Catch any working-tree edit made between startup and the tree
+        // watcher coming online, without breaking startup cursor placement.
+        if tree_ready {
+            let keep_startup = self.startup_working_request.is_some();
+            self.working_changed();
+            if keep_startup && self.working_pending() {
+                self.startup_working_request = Some(self.working_request);
             }
-            Some(Err(e)) => self.set_status(format!("live reload off: {e}")),
-            None => {}
         }
     }
 

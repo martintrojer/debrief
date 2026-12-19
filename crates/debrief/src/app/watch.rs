@@ -89,35 +89,70 @@ fn targets_for(kind: Kind, root: &Path) -> Result<WatchTargets> {
     }
 }
 
-/// The repo watcher and, for git, the working-tree watcher.
+/// The repo watcher and, for git, the working-tree watcher, plus any
+/// setup error. If the repo watcher started and the tree watcher failed,
+/// `repo` is still kept (matching synchronous [`App::start_watcher`]).
 pub struct Watchers {
-    pub repo: RepoWatcher,
+    pub repo: Option<RepoWatcher>,
     pub tree: Option<RepoWatcher>,
+    pub error: Option<String>,
 }
 
 /// Build both watchers from `kind` and `root` alone, so it can run on a
 /// worker thread. Sends [`AppEvent::Reload`] / [`AppEvent::WorkingChanged`].
-pub fn start_all(kind: Kind, root: &Path, tx: Sender<AppEvent>) -> Result<Watchers> {
-    let targets = targets_for(kind, root)?;
-    let refs = tx.clone();
-    let repo = RepoWatcher::start(targets, move || {
-        let _ = refs.send(AppEvent::Reload);
-    })?;
-    let tree = if kind == Kind::Git {
-        Some(tree_watcher(root, move || {
-            let _ = tx.send(AppEvent::WorkingChanged);
-        })?)
-    } else {
-        None
+pub fn start_all(kind: Kind, root: &Path, tx: Sender<AppEvent>) -> Watchers {
+    let targets = match targets_for(kind, root) {
+        Ok(t) => t,
+        Err(e) => {
+            return Watchers {
+                repo: None,
+                tree: None,
+                error: Some(format!("{e:#}")),
+            };
+        }
     };
-    Ok(Watchers { repo, tree })
+    let refs = tx.clone();
+    let repo = match RepoWatcher::start(targets, move || {
+        let _ = refs.send(AppEvent::Reload);
+    }) {
+        Ok(w) => w,
+        Err(e) => {
+            return Watchers {
+                repo: None,
+                tree: None,
+                error: Some(format!("{e:#}")),
+            };
+        }
+    };
+    if kind == Kind::Git {
+        match tree_watcher(root, move || {
+            let _ = tx.send(AppEvent::WorkingChanged);
+        }) {
+            Ok(tree) => Watchers {
+                repo: Some(repo),
+                tree: Some(tree),
+                error: None,
+            },
+            Err(e) => Watchers {
+                repo: Some(repo),
+                tree: None,
+                error: Some(format!("{e:#}")),
+            },
+        }
+    } else {
+        Watchers {
+            repo: Some(repo),
+            tree: None,
+            error: None,
+        }
+    }
 }
 
 /// Watchers built on a worker, handed to the app once. Clonable (as
 /// [`AppEvent`] is); the first [`WatchersReady::take`] gets them, and if
 /// the event is never delivered they drop with the last clone.
 #[derive(Clone)]
-pub struct WatchersReady(Arc<Mutex<Option<Result<Watchers, String>>>>);
+pub struct WatchersReady(Arc<Mutex<Option<Watchers>>>);
 
 impl std::fmt::Debug for WatchersReady {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -126,11 +161,11 @@ impl std::fmt::Debug for WatchersReady {
 }
 
 impl WatchersReady {
-    pub fn new(result: Result<Watchers, String>) -> Self {
-        Self(Arc::new(Mutex::new(Some(result))))
+    pub fn new(watchers: Watchers) -> Self {
+        Self(Arc::new(Mutex::new(Some(watchers))))
     }
 
-    pub fn take(&self) -> Option<Result<Watchers, String>> {
+    pub fn take(&self) -> Option<Watchers> {
         self.0.lock().ok()?.take()
     }
 }

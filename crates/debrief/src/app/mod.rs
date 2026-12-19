@@ -404,6 +404,10 @@ pub struct App {
     /// The first run's merges whose bubbles are marked seen once there is
     /// an event sender (off the UI thread, not at start).
     bubbles_due: Vec<String>,
+    /// Built with a sender: the cursor row at start while the working-copy
+    /// row is still loading. If the cursor is still there when the row
+    /// arrives, it is placed as the synchronous start would have.
+    startup_cursor: Option<usize>,
 }
 
 /// Writes bytes straight to the terminal and flushes them.
@@ -420,6 +424,27 @@ impl App {
     /// Open the seen state and load the log. A repo opened for the first
     /// time starts with every listed commit marked seen.
     pub fn new(vcs: Box<dyn Vcs>, opts: StartOptions) -> anyhow::Result<App> {
+        Self::build(vcs, opts, None)
+    }
+
+    /// [`App::new`] with the event sender already set: merge sizes, the
+    /// working-copy row and a first run's bubble marks load on workers
+    /// ([`AppEvent::MergeSizes`], [`AppEvent::WorkingRow`],
+    /// [`AppEvent::BubbleLoaded`]) instead of blocking construction.
+    /// Pair with [`run::run_with`] and the receiving end of `tx`.
+    pub fn new_with_sender(
+        vcs: Box<dyn Vcs>,
+        opts: StartOptions,
+        tx: Sender<AppEvent>,
+    ) -> anyhow::Result<App> {
+        Self::build(vcs, opts, Some(tx))
+    }
+
+    fn build(
+        vcs: Box<dyn Vcs>,
+        opts: StartOptions,
+        sender: Option<Sender<AppEvent>>,
+    ) -> anyhow::Result<App> {
         use anyhow::Context;
         let seen = Seen::open(&opts.cache_dir, vcs.root())
             .with_context(|| format!("cannot read seen state in {}", opts.cache_dir.display()))?;
@@ -459,7 +484,7 @@ impl App {
             help: help::HelpState::default(),
             clue: clue::ClueState::default(),
             size: (80, 24),
-            sender: None,
+            sender,
             watcher: None,
             tree_watcher: None,
             working: None,
@@ -500,6 +525,7 @@ impl App {
             terminal: Box::new(stdout_write),
             sessions: session::Sessions::new(crate::session::Store::new(&opts_state, &root)),
             bubbles_due: Vec::new(),
+            startup_cursor: None,
         };
         app.review_open();
         app.config = app.opts.config.clone();
@@ -550,7 +576,16 @@ impl App {
         }
         app.set_rows(commits);
         app.cursor = app.first_unseen().unwrap_or(0);
+        if app.working_pending() {
+            app.startup_cursor = Some(app.cursor);
+        }
         app.sessions_load();
+        let due = std::mem::take(&mut app.bubbles_due);
+        if app.sender.is_some() {
+            app.bubbles_request(due);
+        } else {
+            app.bubbles_due = due;
+        }
         Ok(app)
     }
 

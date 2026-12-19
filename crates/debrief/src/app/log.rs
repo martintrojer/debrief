@@ -453,8 +453,14 @@ impl App {
         if request != self.working_request {
             return;
         }
+        let at_start = self.startup_cursor.take().is_some_and(|c| {
+            c == self.cursor && matches!(self.screen, Screen::Log) && self.query.is_none()
+        });
         self.set_working(result);
         self.working_rows();
+        if at_start {
+            self.cursor = self.first_unseen().unwrap_or(0);
+        }
         self.session_working_arrived(request);
     }
 

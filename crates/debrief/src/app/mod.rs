@@ -404,10 +404,11 @@ pub struct App {
     /// The first run's merges whose bubbles are marked seen once there is
     /// an event sender (off the UI thread, not at start).
     bubbles_due: Vec<String>,
-    /// Built with a sender: the cursor row at start while the working-copy
-    /// row is still loading. If the cursor is still there when the row
-    /// arrives, it is placed as the synchronous start would have.
-    startup_cursor: Option<usize>,
+    /// Built with a sender: the startup working-copy request ID while the
+    /// user has not interacted yet and there were no unseen commits at start.
+    /// Cleared on any user input or reload; when that exact request arrives
+    /// with a dirty tree, the cursor moves to row 0 (the working copy).
+    startup_working_request: Option<u64>,
 }
 
 /// Writes bytes straight to the terminal and flushes them.
@@ -525,7 +526,7 @@ impl App {
             terminal: Box::new(stdout_write),
             sessions: session::Sessions::new(crate::session::Store::new(&opts_state, &root)),
             bubbles_due: Vec::new(),
-            startup_cursor: None,
+            startup_working_request: None,
         };
         app.review_open();
         app.config = app.opts.config.clone();
@@ -575,9 +576,10 @@ impl App {
             }
         }
         app.set_rows(commits);
-        app.cursor = app.first_unseen().unwrap_or(0);
-        if app.working_pending() {
-            app.startup_cursor = Some(app.cursor);
+        let first_unseen = app.first_unseen();
+        app.cursor = first_unseen.unwrap_or(0);
+        if app.working_pending() && first_unseen.is_none() {
+            app.startup_working_request = Some(app.working_request);
         }
         app.sessions_load();
         let due = std::mem::take(&mut app.bubbles_due);
@@ -592,7 +594,10 @@ impl App {
     /// Feed one event.
     pub fn event(&mut self, ev: AppEvent) {
         match ev {
-            AppEvent::Key(k) => self.key(k),
+            AppEvent::Key(k) => {
+                self.startup_working_request = None;
+                self.key(k);
+            }
             AppEvent::Resize(c, r) => {
                 self.sidebar_resized(c);
                 self.size = (c, r);
@@ -600,11 +605,18 @@ impl App {
                 self.commit_follow();
             }
             AppEvent::Paste(text) => {
+                self.startup_working_request = None;
                 self.editor_touch(Instant::now());
                 self.paste(&text);
             }
-            AppEvent::EditorAt(path, line, now) => self.editor_at(&path, line, now),
-            AppEvent::Reload => self.reload(false),
+            AppEvent::EditorAt(path, line, now) => {
+                self.startup_working_request = None;
+                self.editor_at(&path, line, now);
+            }
+            AppEvent::Reload => {
+                self.startup_working_request = None;
+                self.reload(false);
+            }
             AppEvent::WorkingChanged => self.working_changed(),
             AppEvent::Loaded { request, result } => self.loaded(request, result),
             AppEvent::WorkingLoaded { request, result } => self.working_loaded(request, result),
@@ -628,6 +640,7 @@ impl App {
             AppEvent::Mouse(m) => {
                 let now = Instant::now();
                 if m.kind != crossterm::event::MouseEventKind::Moved {
+                    self.startup_working_request = None;
                     self.editor_touch(now);
                 }
                 self.mouse(m, now);

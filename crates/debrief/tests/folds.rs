@@ -1253,6 +1253,14 @@ impl vcs::Vcs for StartReads {
     fn current_branch(&self) -> anyhow::Result<Option<String>> {
         self.inner.current_branch()
     }
+    fn branch_revset(
+        &self,
+        branch: &str,
+        trunk: Option<&str>,
+        with_working_copy: bool,
+    ) -> anyhow::Result<String> {
+        self.inner.branch_revset(branch, trunk, with_working_copy)
+    }
     fn merge_size(&self, merge: &str) -> anyhow::Result<usize> {
         self.reads.set(self.reads.get() + 1);
         self.inner.merge_size(merge)
@@ -1311,8 +1319,9 @@ fn new_with_sender_reads_sizes_and_working_row_on_workers() {
     let size = |s: &str| app.rows()[row(&app, s)].fold.unwrap().size;
     assert_eq!(size("Octopus x y z"), Some(3));
     assert_eq!(size("Merge n"), Some(4));
-    // Untouched, the cursor starts on the working row as it would have
-    // synchronously (all seen: row 0).
+    // Untouched on a checked-out branch, the cursor starts on the working
+    // row as it would have synchronously (all seen: row 0).
+    assert_eq!(app.branch_name(), Some("main"));
     assert_eq!(app.working_row_index(), Some(0), "{:?}", summaries(&app));
     assert_eq!(app.cursor(), 0);
 }

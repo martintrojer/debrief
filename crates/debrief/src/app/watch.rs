@@ -19,7 +19,8 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::mpsc::{self, RecvTimeoutError, Sender};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
@@ -28,6 +29,8 @@ use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use notify::{RecursiveMode, Watcher as _};
 
 use crate::vcs::{Kind, Vcs};
+
+use super::AppEvent;
 
 /// Quiet period before a burst of events becomes one reload.
 pub const DEBOUNCE: Duration = Duration::from_millis(300);
@@ -76,9 +79,59 @@ fn canon_parent(p: &Path) -> PathBuf {
 
 /// The watch targets for `vcs`.
 pub fn watch_targets(vcs: &dyn Vcs) -> Result<WatchTargets> {
-    match vcs.kind() {
-        Kind::Git => git_targets(vcs.root()),
-        Kind::Jj => jj_targets(vcs.root()),
+    targets_for(vcs.kind(), vcs.root())
+}
+
+fn targets_for(kind: Kind, root: &Path) -> Result<WatchTargets> {
+    match kind {
+        Kind::Git => git_targets(root),
+        Kind::Jj => jj_targets(root),
+    }
+}
+
+/// The repo watcher and, for git, the working-tree watcher.
+pub struct Watchers {
+    pub repo: RepoWatcher,
+    pub tree: Option<RepoWatcher>,
+}
+
+/// Build both watchers from `kind` and `root` alone, so it can run on a
+/// worker thread. Sends [`AppEvent::Reload`] / [`AppEvent::WorkingChanged`].
+pub fn start_all(kind: Kind, root: &Path, tx: Sender<AppEvent>) -> Result<Watchers> {
+    let targets = targets_for(kind, root)?;
+    let refs = tx.clone();
+    let repo = RepoWatcher::start(targets, move || {
+        let _ = refs.send(AppEvent::Reload);
+    })?;
+    let tree = if kind == Kind::Git {
+        Some(tree_watcher(root, move || {
+            let _ = tx.send(AppEvent::WorkingChanged);
+        })?)
+    } else {
+        None
+    };
+    Ok(Watchers { repo, tree })
+}
+
+/// Watchers built on a worker, handed to the app once. Clonable (as
+/// [`AppEvent`] is); the first [`WatchersReady::take`] gets them, and if
+/// the event is never delivered they drop with the last clone.
+#[derive(Clone)]
+pub struct WatchersReady(Arc<Mutex<Option<Result<Watchers, String>>>>);
+
+impl std::fmt::Debug for WatchersReady {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("WatchersReady")
+    }
+}
+
+impl WatchersReady {
+    pub fn new(result: Result<Watchers, String>) -> Self {
+        Self(Arc::new(Mutex::new(Some(result))))
+    }
+
+    pub fn take(&self) -> Option<Result<Watchers, String>> {
+        self.0.lock().ok()?.take()
     }
 }
 

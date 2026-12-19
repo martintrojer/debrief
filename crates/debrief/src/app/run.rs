@@ -98,9 +98,7 @@ fn event_loop(
     rx: &mpsc::Receiver<AppEvent>,
     mouse: bool,
 ) -> anyhow::Result<()> {
-    if let Err(e) = app.start_watcher() {
-        app.set_status(format!("live reload off: {e:#}"));
-    }
+    app.start_watcher_async();
     if app.opts_follow() {
         app.editor_follow_start();
     }

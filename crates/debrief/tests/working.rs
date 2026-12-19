@@ -1214,3 +1214,56 @@ fn jj_commit_screen_names_the_change_id_once() {
     assert!(!s[11].contains("branch:"), "status: {}", s[11]);
     assert!(!s.iter().any(|l| l.contains(&commit)), "{s:#?}");
 }
+
+/// Feed the app events until one matches `want`; each has 20s to arrive.
+#[track_caller]
+fn feed_until(app: &mut App, rx: &mpsc::Receiver<AppEvent>, want: impl Fn(&AppEvent) -> bool) {
+    loop {
+        let ev = rx
+            .recv_timeout(Duration::from_secs(20))
+            .expect("expected event");
+        let hit = want(&ev);
+        app.event(ev);
+        if hit {
+            return;
+        }
+    }
+}
+
+#[test]
+fn async_watcher_start_installs_watchers_and_delivers_tree_events() {
+    let f = fixture();
+    let mut app = f.app();
+    let (tx, rx) = mpsc::channel();
+    app.set_sender(tx);
+    app.start_watcher_async();
+    feed_until(&mut app, &rx, |e| matches!(e, AppEvent::WatchersStarted(_)));
+    assert!(
+        !app.status().contains("live reload off"),
+        "{}",
+        app.status()
+    );
+    drain_events(&rx);
+    std::fs::write(f.root.join("live.txt"), "x\n").unwrap();
+    feed_until(&mut app, &rx, |e| matches!(e, AppEvent::WorkingChanged));
+}
+
+#[test]
+fn async_watcher_start_reports_errors_on_the_status_line() {
+    let f = fixture();
+    let mut app = f.app();
+    let (tx, rx) = mpsc::channel();
+    app.set_sender(tx);
+    std::fs::remove_dir_all(f.root.join(".git")).unwrap();
+    app.start_watcher_async();
+    feed_until(&mut app, &rx, |e| matches!(e, AppEvent::WatchersStarted(_)));
+    assert!(
+        app.status().starts_with("live reload off: "),
+        "{}",
+        app.status()
+    );
+}
+
+fn drain_events(rx: &mpsc::Receiver<AppEvent>) {
+    while rx.recv_timeout(Duration::from_millis(600)).is_ok() {}
+}

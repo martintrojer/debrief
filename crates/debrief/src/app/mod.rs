@@ -119,6 +119,8 @@ pub enum AppEvent {
     Reload,
     /// git: a file in the working tree changed (from the tree watcher).
     WorkingChanged,
+    /// The watchers built by [`App::start_watcher_async`] (or why not).
+    WatchersStarted(watch::WatchersReady),
     /// A commit's diff from the loader thread, tagged with its request.
     Loaded {
         request: u64,
@@ -618,6 +620,7 @@ impl App {
                 self.reload(false);
             }
             AppEvent::WorkingChanged => self.working_changed(),
+            AppEvent::WatchersStarted(ready) => self.watchers_started(&ready),
             AppEvent::Loaded { request, result } => self.loaded(request, result),
             AppEvent::WorkingLoaded { request, result } => self.working_loaded(request, result),
             AppEvent::WorkingRow { request, result } => self.working_row_loaded(request, result),
@@ -793,6 +796,33 @@ impl App {
 
     /// Watch the repository and send [`AppEvent::Reload`] on changes; for
     /// git also the working tree, sending [`AppEvent::WorkingChanged`].
+    /// Like [`App::start_watcher`], but the git/jj calls, ignore-rule walk
+    /// and recursive registration run on a worker thread. The watchers
+    /// arrive as [`AppEvent::WatchersStarted`]; a failure shows as
+    /// "live reload off". If the app is gone first, they drop on the worker.
+    pub fn start_watcher_async(&mut self) {
+        let Some(tx) = self.sender.clone() else {
+            self.set_status("live reload off: no event sender".to_string());
+            return;
+        };
+        let (kind, root) = (self.vcs.kind(), self.vcs.root().to_path_buf());
+        std::thread::spawn(move || {
+            let result = watch::start_all(kind, &root, tx.clone()).map_err(|e| format!("{e:#}"));
+            let _ = tx.send(AppEvent::WatchersStarted(watch::WatchersReady::new(result)));
+        });
+    }
+
+    fn watchers_started(&mut self, ready: &watch::WatchersReady) {
+        match ready.take() {
+            Some(Ok(w)) => {
+                self.watcher = Some(w.repo);
+                self.tree_watcher = w.tree;
+            }
+            Some(Err(e)) => self.set_status(format!("live reload off: {e}")),
+            None => {}
+        }
+    }
+
     pub fn start_watcher(&mut self) -> anyhow::Result<()> {
         let Some(tx) = self.sender.clone() else {
             anyhow::bail!("no event sender");

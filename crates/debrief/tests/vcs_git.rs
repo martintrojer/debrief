@@ -865,3 +865,16 @@ fn option_like_branch_names_stay_names() {
     assert!(v.branch_revset("--all", None, false).is_err());
     assert!(v.branch_revset("-n1", None, false).is_err());
 }
+
+#[test]
+fn unborn_repo_has_no_branch_and_an_empty_default_log() {
+    let (_t, root) = unborn("sha1");
+    let v = vcs::open(&root, vcs::OpenOptions::default()).unwrap();
+    assert_eq!(v.current_branch().unwrap(), None);
+    assert!(v.log(None, 10).unwrap().is_empty());
+    assert!(
+        v.log(Some("HEAD"), 10).is_err(),
+        "a named revision must exist"
+    );
+    assert!(v.branch_revset("main", None, false).is_err());
+}

@@ -118,22 +118,28 @@ impl Git {
         Ok(out.trim().to_string())
     }
 
-    /// Whether `rev` names a commit.
-    fn exists(&self, rev: &str) -> bool {
-        self.resolve(rev).is_ok()
-    }
-
-    /// The trunk: `origin/HEAD`'s target, else `main`, else `master`.
-    fn trunk(&self) -> Option<String> {
-        let origin = self
-            .git(&["symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"])
-            .ok()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
-        origin
+    /// The trunk and its commit ID: `origin/HEAD`'s target, else `main`,
+    /// else `master`. `find` looks a ref up in a `show-ref` listing that
+    /// holds `origin/HEAD` (when it exists) and the local `main` and
+    /// `master`.
+    fn default_trunk(
+        &self,
+        find: impl Fn(&str) -> Option<String>,
+    ) -> (Option<String>, Option<String>) {
+        if find("refs/remotes/origin/HEAD").is_some()
+            && let Ok(target) = self.git(&["symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"])
+        {
+            let target = target.trim();
+            if !target.is_empty()
+                && let Ok(id) = self.resolve(target)
+            {
+                return (Some(target.to_string()), Some(id));
+            }
+        }
+        ["refs/heads/main", "refs/heads/master"]
             .into_iter()
-            .chain(["refs/heads/main".into(), "refs/heads/master".into()])
-            .find(|r| self.exists(r))
+            .find_map(|r| find(r).map(|id| (Some(r.to_string()), Some(id))))
+            .unwrap_or((None, None))
     }
 
     /// `git log` of `revs` (each one argv element after
@@ -319,10 +325,11 @@ impl Vcs for Git {
     ) -> Result<Vec<CommitInfo>> {
         // Before the first commit the default log is empty; a named
         // revision still has to exist.
-        if revset.is_none() && self.head().is_none() {
-            return Ok(Vec::new());
+        match self.log_revs(&[revset.unwrap_or("HEAD")], path, limit, spine) {
+            // Only a failure needs the extra look: a real error stays one.
+            Err(_) if revset.is_none() && self.head().is_none() => Ok(Vec::new()),
+            r => r,
         }
-        self.log_revs(&[revset.unwrap_or("HEAD")], path, limit, spine)
     }
 
     fn fold(
@@ -379,12 +386,18 @@ impl Vcs for Git {
     }
 
     fn current_branch(&self) -> Result<Option<String>> {
-        // Fails when detached; an unborn branch has no commits to list.
-        let Ok(out) = self.git(&["symbolic-ref", "--quiet", "HEAD"]) else {
+        // One call: HEAD's full ref name. It is `HEAD` when detached and
+        // an error on an unborn branch (no commits to list).
+        let Ok(out) = self.git(&[
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            "--symbolic-full-name",
+            "HEAD",
+        ]) else {
             return Ok(None);
         };
-        let name = out.trim().strip_prefix("refs/heads/").map(str::to_string);
-        Ok(name.filter(|n| self.exists(&format!("refs/heads/{n}"))))
+        Ok(out.trim().strip_prefix("refs/heads/").map(str::to_string))
     }
 
     fn branch_revset(
@@ -393,22 +406,36 @@ impl Vcs for Git {
         trunk: Option<&str>,
         _with_working_copy: bool,
     ) -> Result<String> {
-        // An exact ref, never a revision: `main~1` is not a branch.
+        // One call lists the branch, the default trunks and origin/HEAD,
+        // as exact refs (show-ref patterns are not globs).
         let tip = format!("refs/heads/{branch}");
-        if self
-            .git(&["show-ref", "--verify", "--quiet", &tip])
-            .is_err()
-        {
-            return Err(NoSuchBranch(branch.to_string()).into());
-        }
-        let trunk = match trunk {
-            Some(t) => {
-                self.resolve(t).with_context(|| format!("trunk {t}"))?;
-                Some(t.to_string())
-            }
-            None => self.trunk(),
+        let listed = self
+            .git(&[
+                "show-ref",
+                &tip,
+                "refs/heads/main",
+                "refs/heads/master",
+                "refs/remotes/origin/HEAD",
+            ])
+            .unwrap_or_default();
+        let find = |name: &str| {
+            listed.lines().find_map(|l| {
+                let (id, r) = l.split_once(' ')?;
+                (r == name).then(|| id.to_string())
+            })
         };
-        let Some(trunk) = trunk else {
+        // An exact ref, never a revision: `main~1` is not a branch.
+        let Some(tip_id) = find(&tip) else {
+            return Err(NoSuchBranch(branch.to_string()).into());
+        };
+        let (trunk, trunk_id) = match trunk {
+            Some(t) => (
+                Some(t.to_string()),
+                Some(self.resolve(t).with_context(|| format!("trunk {t}"))?),
+            ),
+            None => self.default_trunk(find),
+        };
+        let (Some(trunk), Some(trunk_id)) = (trunk, trunk_id) else {
             return Ok(tip);
         };
         // Trunk's own branch (`main` for `origin/main`), even when ahead
@@ -426,14 +453,13 @@ impl Vcs for Git {
             return Ok(tip);
         }
         let in_trunk = self
-            .git(&["merge-base", "--is-ancestor", &tip, &trunk])
+            .git(&["merge-base", "--is-ancestor", &tip_id, &trunk_id])
             .is_ok();
         if in_trunk {
             return Ok(tip);
         }
         // Trunk by commit ID: the query stays good if its ref goes away.
-        let trunk = self.resolve(&trunk)?;
-        Ok(format!("{trunk}..{tip}"))
+        Ok(format!("{trunk_id}..{tip}"))
     }
 
     fn show(&self, commit: &str, context: DiffContext) -> Result<CommitDiff> {

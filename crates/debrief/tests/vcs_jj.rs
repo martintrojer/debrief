@@ -907,3 +907,42 @@ fn without_a_remote_a_master_bookmark_is_trunk_and_without_one_the_whole_history
         ["f2", "f1", "second", "first"]
     );
 }
+
+#[test]
+fn startup_reads_take_few_jj_calls() {
+    if !have_jj() {
+        return;
+    }
+    let e = branchy();
+    let jj = vcs::Jj::new(e.root.clone(), OpenOptions { snapshot: true });
+    jj.refresh(false).unwrap();
+    let at = e.jj(&[
+        "--ignore-working-copy",
+        "log",
+        "--no-graph",
+        "-r",
+        "@",
+        "-T",
+        "commit_id",
+    ]);
+    let before = jj.jj_calls();
+    // `@` is empty on `main`: the bookmark comes from `@-`, in one call.
+    assert_eq!(jj.current_branch().unwrap().as_deref(), Some("main"));
+    assert_eq!(jj.jj_calls() - before, 1, "current_branch");
+    // `@` was read with it.
+    assert_eq!(
+        jj.working_copy_commit().unwrap().as_deref(),
+        Some(at.trim())
+    );
+    assert_eq!(jj.jj_calls() - before, 1, "working_copy_commit is cached");
+    // Tip, trunk candidates in one call; the merged-into-trunk check in one.
+    jj.branch_revset("feat/x", None, false).unwrap();
+    assert_eq!(jj.jj_calls() - before, 3, "branch_revset");
+    // Unknown, and trunk-less whole history, are one call each.
+    let b = jj.jj_calls();
+    assert!(jj.branch_revset("nope", None, false).is_err());
+    assert_eq!(jj.jj_calls() - b, 1, "unknown branch");
+    let b = jj.jj_calls();
+    jj.branch_revset("main", None, false).unwrap();
+    assert_eq!(jj.jj_calls() - b, 1, "main is its own trunk");
+}

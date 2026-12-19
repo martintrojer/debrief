@@ -89,6 +89,8 @@ pub struct Jj {
     calls: Cell<usize>,
     /// The last [`Jj::heads`] answer: (op, revset, up to two heads).
     heads: RefCell<Option<(String, String, Vec<String>)>>,
+    /// `@`'s commit ID as last read at a pinned op: (op, commit ID).
+    at: RefCell<Option<(String, String)>>,
 }
 
 impl Jj {
@@ -101,6 +103,7 @@ impl Jj {
             merge_batch: MERGE_BATCH,
             calls: Cell::new(0),
             heads: RefCell::new(None),
+            at: RefCell::new(None),
         }
     }
 
@@ -130,6 +133,7 @@ impl Jj {
             merge_batch: MERGE_BATCH,
             calls: Cell::new(0),
             heads: RefCell::new(None),
+            at: RefCell::new(None),
         }
     }
 
@@ -241,6 +245,14 @@ impl Jj {
             *self.heads.borrow_mut() = Some((op.to_string(), r.to_string(), h.clone()));
         }
         Ok(h)
+    }
+
+    /// Remember `@`'s commit ID at `op`. Answers at `@` (no pinned op)
+    /// are not kept.
+    fn remember_at(&self, op: &str, id: &str) {
+        if op != "@" {
+            *self.at.borrow_mut() = Some((op.to_string(), id.to_string()));
+        }
     }
 
     /// The first-parent chain `s` (newest first), narrowed to `path` as
@@ -375,8 +387,14 @@ impl Vcs for Jj {
     }
 
     fn working_copy_commit(&self) -> Result<Option<String>> {
+        let op = self.at_op()?;
+        if let Some((o, id)) = &*self.at.borrow()
+            && *o == op
+        {
+            return Ok(Some(id.clone()));
+        }
         let out = self.jj(
-            &self.at_op()?,
+            &op,
             &[
                 "log",
                 "--no-graph",
@@ -385,7 +403,11 @@ impl Vcs for Jj {
                 r#"commit_id ++ "\n""#,
             ],
         )?;
-        Ok(out.lines().find(|l| !l.is_empty()).map(str::to_string))
+        let id = out.lines().find(|l| !l.is_empty()).map(str::to_string);
+        if let Some(id) = &id {
+            self.remember_at(&op, id);
+        }
+        Ok(id)
     }
 
     fn log(&self, revset: Option<&str>, limit: usize) -> Result<Vec<CommitInfo>> {
@@ -471,26 +493,33 @@ impl Vcs for Jj {
     }
 
     fn current_branch(&self) -> Result<Option<String>> {
+        // One call over `@` and its parents; `@`'s own bookmarks win, and
+        // the parents' count only when `@` has none.
         let op = self.at_op()?;
-        for rev in ["--revisions=@", "--revisions=@-"] {
-            let out = self.jj(
-                &op,
-                &[
-                    "log",
-                    "--no-graph",
-                    rev,
-                    "-T",
-                    r#"local_bookmarks.map(|b| stringify(b.name()) ++ "\n").join("")"#,
-                ],
-            )?;
-            let names: Vec<&str> = out.lines().filter(|l| !l.is_empty()).collect();
-            match names[..] {
-                [] => continue,
-                [one] => return Ok(Some(one.to_string())),
-                _ => return Ok(None),
+        let out = self.jj(
+            &op,
+            &[
+                "log",
+                "--no-graph",
+                "--revisions=@ | @-",
+                "-T",
+                r#"commit_id ++ "\x1f" ++ if(current_working_copy, "@", "-") ++ "\x1f" ++ local_bookmarks.map(|b| stringify(b.name())).join("\x1f") ++ "\x1e""#,
+            ],
+        )?;
+        let (mut at, mut parents) = (Vec::new(), Vec::new());
+        for r in parse_tagged(&out) {
+            if r.flag == "@" {
+                self.remember_at(&op, r.id);
+                at.extend(r.names);
+            } else {
+                parents.extend(r.names);
             }
         }
-        Ok(None)
+        let names = if at.is_empty() { parents } else { at };
+        match &names[..] {
+            [one] => Ok(Some(one.to_string())),
+            _ => Ok(None),
+        }
     }
 
     fn branch_revset(
@@ -506,30 +535,59 @@ impl Vcs for Jj {
             let out = self.jj(&op, &["log", "--no-graph", "-n", "1", &rev, "-T", r#""x""#])?;
             Ok(!out.is_empty())
         };
-        if !has(&tip)? {
-            return Err(NoSuchBranch(branch.to_string()).into());
-        }
-        // `trunk()` is the root commit when no remote names a trunk: then a
-        // local `main` or `master` bookmark is trunk, as for git.
         let trunk = match trunk {
-            Some(t) => format!("({t})"),
-            None if has("trunk() ~ root()")? => "(trunk())".to_string(),
-            None => match ["main", "master"]
-                .into_iter()
-                .find(|b| has(&bookmark(b)).unwrap_or(false))
-            {
-                Some(b) if b == branch => {
-                    return Ok(format!("::{}", heads_of(&tip, with_working_copy)));
+            Some(t) => {
+                if !has(&tip)? {
+                    return Err(NoSuchBranch(branch.to_string()).into());
                 }
-                Some(b) => format!("({})", bookmark(b)),
-                None => return Ok(format!("::{}", heads_of(&tip, with_working_copy))),
-            },
+                format!("({t})")
+            }
+            None => {
+                // One call for the tip, a non-root `trunk()`, and the
+                // `main` and `master` bookmarks: each commit says which
+                // it is.
+                let revset = format!(
+                    "{tip} | (trunk() ~ root()) | {} | {}",
+                    bookmark("main"),
+                    bookmark("master")
+                );
+                let rev = format!("--revisions={revset}");
+                let out = self.jj(
+                    &op,
+                    &[
+                        "log",
+                        "--no-graph",
+                        &rev,
+                        "-T",
+                        r#"commit_id ++ "\x1f" ++ if(self.contained_in("trunk() ~ root()"), "t", "-") ++ "\x1f" ++ local_bookmarks.map(|b| stringify(b.name())).join("\x1f") ++ "\x1e""#,
+                    ],
+                )?;
+                let recs = parse_tagged(&out);
+                let named = |n: &str| recs.iter().any(|r| r.names.contains(&n));
+                if !named(branch) {
+                    return Err(NoSuchBranch(branch.to_string()).into());
+                }
+                // `trunk()` is the root commit when no remote names a
+                // trunk: then a local `main` or `master` bookmark is
+                // trunk, as for git.
+                if recs.iter().any(|r| r.flag == "t") {
+                    "(trunk())".to_string()
+                } else {
+                    match ["main", "master"].into_iter().find(|b| named(b)) {
+                        Some(b) if b == branch => {
+                            return Ok(format!("::{}", heads_of(&tip, with_working_copy)));
+                        }
+                        Some(b) => format!("({})", bookmark(b)),
+                        None => return Ok(format!("::{}", heads_of(&tip, with_working_copy))),
+                    }
+                }
+            }
         };
         let heads = heads_of(&tip, with_working_copy);
         // Trunk's own bookmark (`main` for `main@origin`), even when ahead
         // of it, and a bookmark merged into trunk: the whole history.
         let own = format!("remote_bookmarks(exact:{}) & {trunk}", quote(branch));
-        if has(&own)? || has(&format!("{tip} & ::{trunk}"))? {
+        if has(&format!("({own}) | ({tip} & ::{trunk})"))? {
             return Ok(format!("::{heads}"));
         }
         Ok(format!("{trunk}..{heads}"))
@@ -600,6 +658,29 @@ fn bubble_of(m: &str) -> String {
 /// Spine merges per revset in [`Jj::spine_log`]'s bubble query, so the
 /// argument stays a sane size.
 const MERGE_BATCH: usize = 100;
+
+/// One commit of a tagged listing: its ID, a one-letter flag and its
+/// local bookmark names.
+struct Tagged<'a> {
+    id: &'a str,
+    flag: &'a str,
+    names: Vec<&'a str>,
+}
+
+/// Parse `commit_id \x1f flag \x1f name \x1f name... \x1e` records.
+fn parse_tagged(out: &str) -> Vec<Tagged<'_>> {
+    out.split('\x1e')
+        .filter_map(|rec| {
+            let mut f = rec.trim_start_matches('\n').split('\x1f');
+            let (id, flag) = (f.next()?, f.next()?);
+            (!id.is_empty()).then(|| Tagged {
+                id,
+                flag,
+                names: f.filter(|n| !n.is_empty()).collect(),
+            })
+        })
+        .collect()
+}
 
 fn parse_log(out: &str) -> Result<Vec<CommitInfo>> {
     out.split('\x1e')

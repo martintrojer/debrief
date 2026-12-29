@@ -59,11 +59,9 @@ jobs:
           case "$TARGET" in
           x86_64-unknown-linux-musl)
             export CC_x86_64_unknown_linux_musl=musl-gcc
-            export CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=musl-gcc
             ;;
           aarch64-unknown-linux-musl)
             export CC_aarch64_unknown_linux_musl=musl-gcc
-            export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=musl-gcc
             ;;
           esac
           cargo build --release --locked -p debrief --target "$TARGET"
@@ -100,9 +98,18 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
       - name: Smoke test
         shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
         run: |
-          "target/${{ matrix.target }}/release/debrief" --version
-          "target/${{ matrix.target }}/release/debrief" --help | head -3
+          bin="target/${TARGET}/release/debrief"
+          case "$TARGET" in
+          *-linux-musl)
+            file "$bin"
+            file "$bin" | grep -q 'statically linked'
+            ;;
+          esac
+          "$bin" --version
+          "$bin" --help | head -3
       - uses: actions/upload-artifact@v4
         with:
           name: debrief-${{ matrix.target }}

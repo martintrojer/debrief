@@ -48,23 +48,18 @@ agent as one markdown review.
 
 ## Install
 
-```sh
-cargo install debrief
-```
-
-Prebuilt binaries for macOS (Apple silicon) and Linux (x86_64, aarch64)
-are on the [releases page](https://github.com/martintrojer/debrief/releases), or with
-[mise](https://mise.jdx.dev): `mise use -g github:martintrojer/debrief`. From a
-checkout: `cargo install --path crates/debrief`.
-
-With Nix (use `github:martintrojer/debrief/vVERSION` to pin a release):
+macOS (Apple silicon) and Linux (`x86_64`, `aarch64`):
 
 ```sh
-nix profile install github:martintrojer/debrief
+brew install martintrojer/tap/debrief                                   # Homebrew (macOS, Linux)
+mise use -g github:martintrojer/debrief                                 # mise
+sudo dnf copr enable martintrojer/debrief && sudo dnf install debrief   # Fedora, EPEL 9/10
+nix profile install github:martintrojer/debrief                         # Nix
+cargo install debrief                                                   # Cargo
 ```
 
-The flake provides `debrief`, `debrief-debug`, an overlay (`overlays.default`),
-and a dev shell (`nix develop`).
+Debian/Ubuntu APT repo, Arch Linux Pacman repo, static musl builds (older
+glibc), Nix flake outputs, and release tarballs: [docs/INSTALL.md](docs/INSTALL.md).
 
 You need `git` or `jj` on `PATH`. The log's session marker is a Nerd Font
 glyph.

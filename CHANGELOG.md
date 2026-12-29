@@ -2,6 +2,19 @@
 
 All notable changes to debrief are documented here. Entries cover `v0.6.0` onward.
 
+## [0.6.10] - 2026-12-29
+
+### Added
+- Multi-channel release packaging: Homebrew tap, Debian/Ubuntu APT, Arch Linux Pacman, Fedora/EPEL Copr, and static Linux musl tarballs (`docs/INSTALL.md`).
+- Nix flake (`flake.nix`) with `debrief`, `debrief-debug`, overlay, and dev shell.
+
+### Changed
+- Collapse startup git/jj subprocess calls and load merge sizes, working-copy row, bubble marks, and file watchers asynchronously on worker threads.
+
+### Fixed
+- Keep the repo watcher active on working-tree watcher errors and refresh the tree when the watcher becomes ready.
+- Track the startup working-copy request ID for initial cursor placement.
+
 ## [0.6.9] - 2026-11-28
 
 ### Fixed
@@ -71,6 +84,7 @@ All notable changes to debrief are documented here. Entries cover `v0.6.0` onwar
 ### Docs
 - Reorganised `config.default.toml` with section banners and prose examples.
 
+[0.6.10]: https://github.com/martintrojer/debrief/compare/v0.6.9...v0.6.10
 [0.6.9]: https://github.com/martintrojer/debrief/compare/v0.6.8...v0.6.9
 [0.6.8]: https://github.com/martintrojer/debrief/compare/v0.6.7...v0.6.8
 [0.6.7]: https://github.com/martintrojer/debrief/compare/v0.6.6...v0.6.7

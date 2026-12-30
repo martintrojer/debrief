@@ -24,10 +24,10 @@
 //! flight stale. Once it lands the cursor stays on its commit and the
 //! move that asked for it runs again, unless the cursor moved meanwhile.
 
-use crate::seen::Status;
-use crate::vcs::{CommitInfo, Kind, OpenOptions, WorkingStatus};
+use crate::seen::{Mark, Status};
+use crate::vcs::{CommitInfo, Kind, OpenOptions, Vcs, WorkingStatus};
 
-use super::{App, AppEvent, Row, Screen};
+use super::{App, AppEvent, LoadedBubble, Row, Screen};
 
 /// The commit ID of git's synthetic working-copy row (not a hex ID, so it
 /// never names a commit).
@@ -47,6 +47,33 @@ pub fn is_fold_more(id: &str) -> bool {
 /// The most commits of one bubble a seen mark reads (opening a merge, or
 /// the first run); a larger bubble has only these marked.
 const BUBBLE_CAP: usize = 10_000;
+
+/// The most marks one [`AppEvent::BubblesLoaded`] holds: as many as one
+/// listing reads, so a page read in one listing is one event.
+const MARK_CHUNK: usize = crate::vcs::BATCH_COMMITS;
+
+/// Read the bubbles of `merges` and `send` them, or why one can't be read,
+/// in as few chunks of up to [`MARK_CHUNK`] marks as hold them. Never holds
+/// more than a chunk and a bubble besides what the backend is reading.
+fn read_bubbles(v: &dyn Vcs, merges: &[String], send: &mut dyn FnMut(Vec<LoadedBubble>)) {
+    let mut chunk = Vec::new();
+    let mut held = 0;
+    v.bubbles(merges, BUBBLE_CAP, &mut |merge, bubble| {
+        let marks: Result<Vec<Mark>, String> = bubble
+            .map(|b| b.into_iter().map(Mark::from).collect())
+            .map_err(|e| format!("{e:#}"));
+        let n = marks.as_ref().map_or(0, Vec::len);
+        if held + n > MARK_CHUNK {
+            send(std::mem::take(&mut chunk));
+            held = 0;
+        }
+        held += n;
+        chunk.push((merge.to_string(), marks));
+    });
+    if !chunk.is_empty() {
+        send(chunk);
+    }
+}
 
 /// A synthetic row's ID: git's working copy or a fold's `… more`.
 pub(super) fn is_synthetic(id: &str) -> bool {
@@ -704,21 +731,16 @@ impl App {
     }
 
     /// Read the bubbles of `merges` to mark them seen: on a worker with
-    /// an event sender (one [`AppEvent::BubbleLoaded`] per merge, in
-    /// order), inline without.
+    /// an event sender (one [`AppEvent::BubblesLoaded`] for them all, more
+    /// only past [`MARK_CHUNK`] commits), inline without.
     pub(super) fn bubbles_request(&mut self, merges: Vec<String>) {
         if merges.is_empty() {
             return;
         }
         let Some(tx) = self.sender.clone() else {
-            for merge in merges {
-                let result = self
-                    .vcs
-                    .bubble(&merge, BUBBLE_CAP)
-                    .map_err(|e| format!("{e:#}"));
-                self.bubble_loaded(&merge, result);
-            }
-            return;
+            let mut bubbles = Vec::new();
+            read_bubbles(&*self.vcs, &merges, &mut |b| bubbles.extend(b));
+            return self.bubbles_loaded(bubbles);
         };
         let (root, opts, pin) = (
             self.vcs.root().to_path_buf(),
@@ -726,39 +748,42 @@ impl App {
             self.vcs.pinned_op(),
         );
         std::thread::spawn(move || {
-            let v = crate::vcs::reopen(&root, opts, pin);
-            for merge in merges {
-                let result = match &v {
-                    Ok(v) => v.bubble(&merge, BUBBLE_CAP),
-                    Err(e) => Err(anyhow::anyhow!("{e:#}")),
-                };
-                let result = result.map_err(|e| format!("{e:#}"));
-                if tx.send(AppEvent::BubbleLoaded { merge, result }).is_err() {
-                    return;
+            let mut send = |bubbles| {
+                let _ = tx.send(AppEvent::BubblesLoaded(bubbles));
+            };
+            match crate::vcs::reopen(&root, opts, pin) {
+                Ok(v) => read_bubbles(&*v, &merges, &mut send),
+                Err(e) => {
+                    let e = format!("{e:#}");
+                    send(merges.into_iter().map(|m| (m, Err(e.clone()))).collect());
                 }
             }
         });
     }
 
-    /// A merge's bubble from [`App::bubbles_request`]: marked seen.
-    pub(super) fn bubble_loaded(&mut self, merge: &str, result: Result<Vec<CommitInfo>, String>) {
-        match result {
-            Ok(commits) => self.mark_bubble(&commits),
-            Err(e) => self.set_status(format!(
+    /// The bubbles from [`App::bubbles_request`]: those read are marked
+    /// seen, in one write; a failed one is named in the status line, unless
+    /// the seen state can't be written, which matters more.
+    pub(super) fn bubbles_loaded(&mut self, bubbles: Vec<LoadedBubble>) {
+        let mut read = Vec::new();
+        let mut failed = None;
+        for (merge, result) in bubbles {
+            match result {
+                Ok(marks) => read.push(marks),
+                Err(e) => failed = Some((merge, e)),
+            }
+        }
+        // With nothing to add this only retries a write that failed, so a
+        // read error can't hide that one either.
+        if let Err(e) = self.seen.mark_ids(read.into_iter().flatten()) {
+            return self.set_status(format!("cannot write seen state: {e}"));
+        }
+        self.restatus();
+        if let Some((merge, e)) = failed {
+            self.set_status(format!(
                 "cannot mark {}'s commits seen: {e}",
                 &merge[..merge.len().min(8)]
-            )),
-        }
-    }
-
-    /// Mark a merge's bubble (`commits`) seen.
-    pub(super) fn mark_bubble(&mut self, commits: &[CommitInfo]) {
-        if commits.is_empty() {
-            return;
-        }
-        match self.seen.mark_all(commits) {
-            Ok(()) => self.restatus(),
-            Err(e) => self.set_status(format!("cannot write seen state: {e}")),
+            ));
         }
     }
 
@@ -898,5 +923,95 @@ mod tests {
         assert!(is_zero_id(&"0".repeat(40)));
         assert!(!is_zero_id(""));
         assert!(!is_zero_id("00a0"));
+    }
+
+    /// Reads every merge alone, its bubble `size` commits; one named
+    /// `bad...` fails.
+    struct Alone {
+        size: usize,
+        read: std::cell::Cell<usize>,
+    }
+
+    impl Vcs for Alone {
+        fn kind(&self) -> Kind {
+            Kind::Git
+        }
+        fn root(&self) -> &std::path::Path {
+            std::path::Path::new("/")
+        }
+        fn open_options(&self) -> OpenOptions {
+            OpenOptions::default()
+        }
+        fn log(&self, _: Option<&str>, _: usize) -> anyhow::Result<Vec<CommitInfo>> {
+            Ok(Vec::new())
+        }
+        fn bubble(&self, merge: &str, limit: usize) -> anyhow::Result<Vec<CommitInfo>> {
+            if merge.starts_with("bad") {
+                anyhow::bail!("gone");
+            }
+            let n = self.size.min(limit);
+            self.read.set(self.read.get() + n);
+            let info = |i| CommitInfo {
+                commit: format!("{merge}-{i}"),
+                change: Some(format!("z{merge}-{i}")),
+                author: String::new(),
+                time: 0,
+                summary: String::new(),
+                parents: Vec::new(),
+            };
+            Ok((0..n).map(info).collect())
+        }
+        fn show(&self, _: &str, _: crate::vcs::Context) -> anyhow::Result<crate::vcs::CommitDiff> {
+            anyhow::bail!("no diff")
+        }
+        fn stat(&self, _: &str) -> anyhow::Result<crate::vcs::CommitStat> {
+            anyhow::bail!("no stat")
+        }
+    }
+
+    /// The marks in a chunk.
+    fn marks(chunk: &[LoadedBubble]) -> usize {
+        chunk.iter().flat_map(|(_, b)| b).map(Vec::len).sum()
+    }
+
+    #[test]
+    fn huge_bubbles_are_sent_in_chunks_while_the_rest_are_unread() {
+        let v = Alone {
+            size: 2 * BUBBLE_CAP,
+            read: Default::default(),
+        };
+        let mut merges: Vec<String> = (0..25).map(|i| format!("m{i}")).collect();
+        merges.insert(3, "bad".into());
+        let (mut sent, mut chunks, mut got) = (0, Vec::new(), Vec::new());
+        read_bubbles(&v, &merges, &mut |chunk| {
+            // Held: this chunk and at most the bubble that did not fit.
+            assert!(v.read.get() - sent <= MARK_CHUNK + BUBBLE_CAP);
+            sent += marks(&chunk);
+            chunks.push(marks(&chunk));
+            got.extend(chunk.into_iter().map(|(m, b)| (m, b.map(|b| b[0].clone()))));
+        });
+        assert_eq!(chunks, [MARK_CHUNK, MARK_CHUNK, 5 * BUBBLE_CAP]);
+        // Every merge once, its commits' IDs or its error with it.
+        let names: Vec<&String> = got.iter().map(|(m, _)| m).collect();
+        assert_eq!(names, merges.iter().collect::<Vec<_>>());
+        assert_eq!(got[3].1, Err("gone".into()));
+        let first = Mark {
+            commit: "m24-0".into(),
+            change: Some("zm24-0".into()),
+        };
+        assert_eq!(got[25].1, Ok(first));
+    }
+
+    #[test]
+    fn bubbles_that_fit_are_one_chunk() {
+        let v = Alone {
+            size: MARK_CHUNK / 200,
+            read: Default::default(),
+        };
+        let merges: Vec<String> = (0..200).map(|i| format!("m{i}")).collect();
+        let mut chunks = Vec::new();
+        read_bubbles(&v, &merges, &mut |chunk| chunks.push(marks(&chunk)));
+        assert_eq!(chunks, [MARK_CHUNK]);
+        read_bubbles(&v, &[], &mut |_| panic!("nothing to send"));
     }
 }

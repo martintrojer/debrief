@@ -2,7 +2,7 @@
 //! changes, the user has looked at. One JSON file per repo root under
 //! `<cache>/seen/`, written by rename. A single writer is assumed.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -31,11 +31,30 @@ struct File {
     changes: BTreeSet<String>,
 }
 
+/// What a seen mark keeps of a commit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Mark {
+    pub commit: String,
+    pub change: Option<String>,
+}
+
+impl From<CommitInfo> for Mark {
+    fn from(c: CommitInfo) -> Mark {
+        Mark {
+            commit: c.commit,
+            change: c.change,
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct Seen {
     path: PathBuf,
     data: File,
     fresh: bool,
+    /// The file holds `data`: false before the first write and after a
+    /// failed one, so the next mark writes even if it adds nothing.
+    saved: bool,
 }
 
 /// `<cache>/seen/<16 hex of blake3(root)>.json`.
@@ -78,7 +97,12 @@ impl Seen {
             ),
             Err(e) => return Err(e),
         };
-        Ok(Seen { path, data, fresh })
+        Ok(Seen {
+            path,
+            data,
+            fresh,
+            saved: !fresh,
+        })
     }
 
     /// No seen file existed when this state was opened (the repo was
@@ -109,25 +133,66 @@ impl Seen {
         self.mark_all(std::slice::from_ref(c))
     }
 
+    /// Mark `commits` and their changes seen, in one write; none when the
+    /// file already holds them all.
     pub fn mark_all(&mut self, commits: &[CommitInfo]) -> io::Result<()> {
         for c in commits {
-            self.data.commits.insert(c.commit.clone());
-            if let Some(ch) = &c.change {
+            if !self.data.commits.contains(&c.commit) {
+                self.data.commits.insert(c.commit.clone());
+                self.saved = false;
+            }
+            if let Some(ch) = &c.change
+                && !self.data.changes.contains(ch)
+            {
                 self.data.changes.insert(ch.clone());
+                self.saved = false;
             }
         }
-        self.write()?;
+        self.save()
+    }
+
+    /// [`Seen::mark_all`] of bare marks, moved in rather than copied.
+    pub fn mark_ids(&mut self, marks: impl IntoIterator<Item = Mark>) -> io::Result<()> {
+        for m in marks {
+            if self.data.commits.insert(m.commit) {
+                self.saved = false;
+            }
+            if let Some(ch) = m.change
+                && self.data.changes.insert(ch)
+            {
+                self.saved = false;
+            }
+        }
+        self.save()
+    }
+
+    /// Write `data` unless the file already holds it.
+    fn save(&mut self) -> io::Result<()> {
+        if !self.saved {
+            self.write()?;
+            self.saved = true;
+        }
         self.fresh = false;
         Ok(())
     }
 
     /// The watermark: `seen` and their changes are seen, `unseen` and
-    /// their changes are not (`New` again). One write.
+    /// their changes are not (`New` again), but a commit or change in both
+    /// (jj: one rewritten) stays seen. One write; none when nothing
+    /// changes.
     pub fn set_watermark(&mut self, seen: &[CommitInfo], unseen: &[CommitInfo]) -> io::Result<()> {
+        // Removing what `mark_all` would only put back is no change.
+        let commits: HashSet<&String> = seen.iter().map(|c| &c.commit).collect();
+        let changes: HashSet<&String> = seen.iter().filter_map(|c| c.change.as_ref()).collect();
         for c in unseen {
-            self.data.commits.remove(&c.commit);
-            if let Some(ch) = &c.change {
-                self.data.changes.remove(ch);
+            if !commits.contains(&c.commit) && self.data.commits.remove(&c.commit) {
+                self.saved = false;
+            }
+            if let Some(ch) = &c.change
+                && !changes.contains(ch)
+                && self.data.changes.remove(ch)
+            {
+                self.saved = false;
             }
         }
         self.mark_all(seen)

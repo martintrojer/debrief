@@ -338,6 +338,46 @@ fn merge_size_and_bubble_count_nested_commits() {
 }
 
 #[test]
+fn batched_sizes_and_bubbles_match_each_merge_read_alone() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    common::graph_repo(&root, &common::tangled(1, 25));
+    // A merge of an unrelated history on top.
+    let tree = git(&root, &["rev-parse", "HEAD^{tree}"]);
+    let other = git(&root, &["commit-tree", tree.trim(), "-m", "other root"]);
+    let args = ["-p", "HEAD", "-p", other.trim(), "-m", "unrelated"];
+    let top = git(&root, &[&["commit-tree", tree.trim()], &args[..]].concat());
+    git(&root, &["reset", "-q", "--hard", top.trim()]);
+
+    let v = open(&root);
+    let spine = v.log_in(None, None, 1000, true).unwrap();
+    let merges = common::merge_ids(&spine);
+    assert!(merges.len() > 15, "{}", merges.len());
+    common::check_batched(&*v, &merges);
+    // Spine merges a path lists, with others left out between them.
+    let some = common::merge_ids(&v.log_in(None, Some("p"), 1000, true).unwrap());
+    assert!(some.len() > 1 && some.len() < merges.len());
+    common::check_batched(&*v, &some);
+    // Every merge, nested ones too, in either order: many chains.
+    let mut all = common::merge_ids(&v.log(None, 1000).unwrap());
+    assert!(all.len() > merges.len());
+    common::check_batched(&*v, &all);
+    all.reverse();
+    common::check_batched(&*v, &all);
+    common::check_batched(&*v, &[]);
+
+    // A commit without a parent has no size: the batch fails as it does
+    // alone, and costs the others nothing.
+    let mut bad = merges[..3].to_vec();
+    bad.insert(1, spine.last().unwrap().commit.clone());
+    assert!(v.merge_size(&bad[1]).is_err());
+    assert!(v.merge_sizes(&bad).is_err());
+    let got = common::read_bubbles(&*v, &bad, 10);
+    let ok: Vec<bool> = got.iter().map(Result::is_ok).collect();
+    assert_eq!(ok, [true, false, true, true]);
+}
+
+#[test]
 fn spine_with_a_path_lists_merges_whose_bubble_touched_it() {
     let (_t, v) = bubbles();
     check_bubbles_path(&*v, None, &bubbles_by_summary(&*v, "HEAD"));

@@ -98,9 +98,17 @@ paging then count matching commits.
 - **Seen state.** A first run marks what it lists seen and, under a path
   filter, the unfiltered log's first page too, so neither a later
   unfiltered run nor this one starts with old commits marked new.
-  Folded, it also marks each listed merge's bubble (`Vcs::bubble`, one
-  `BubbleLoaded` per merge from a worker once the event loop's sender is
-  set), as opening a merge does.
+  Folded, it also marks the listed merges' bubbles (`Vcs::bubbles`, one
+  `BubblesLoaded` for them all from a worker once the event loop's sender
+  is set), as opening a merge does. Only commit and change IDs are kept,
+  and past 100,000 commits the worker sends what it has and goes on, so
+  it never holds a huge history whole. A mark that changes nothing writes
+  nothing.
+- **Merge sizes and bubbles** of a page are read in one listing: the
+  merges' ancestors less those of the last merge's first parent, walked in
+  memory along real parent links, so what a path filter leaves out of the
+  log changes no count. A merge that listing can't answer (nested, off
+  another chain, or spread over more than 100,000 commits) is read alone.
 - **The open commit** stays open when a new path drops it from the log;
   `]]` / `[[` then go to the nearest shown commit around its old place.
 

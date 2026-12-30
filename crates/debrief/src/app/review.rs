@@ -198,14 +198,43 @@ impl App {
             return Vec::new();
         };
         let (rows, side) = (self.commit_rows(), self.split_side());
-        let mut targets: Vec<usize> = if cs.len() <= SCAN_COMMENTS {
-            cs.iter()
-                .filter_map(|c| (0..rows.len()).find(|&r| row_covers(diff, rows, side, r, c)))
-                .collect()
+        // Scan linearly while cumulative row checks stay within one pass over
+        // the diff (or for tiny batches), then build the index once for the
+        // remaining comments so near-top batches stay O(pos) even on huge diffs.
+        let mut targets = Vec::new();
+        let mut budget = if cs.len() <= SCAN_COMMENTS {
+            usize::MAX
         } else {
-            let index = LineIndex::new(diff, rows, side);
-            cs.iter().filter_map(|c| index.first_row(c)).collect()
+            rows.len()
         };
+        let mut index: Option<LineIndex<'_>> = None;
+        for c in cs {
+            if let Some(idx) = &index {
+                if let Some(r) = idx.first_row(c) {
+                    targets.push(r);
+                }
+                continue;
+            }
+            let limit = rows.len().min(budget);
+            let mut found = None;
+            let mut checked = 0;
+            for r in 0..limit {
+                checked += 1;
+                if row_covers(diff, rows, side, r, c) {
+                    found = Some(r);
+                    break;
+                }
+            }
+            budget = budget.saturating_sub(checked);
+            if let Some(r) = found {
+                targets.push(r);
+            } else if limit < rows.len() {
+                let idx = index.insert(LineIndex::new(diff, rows, side));
+                if let Some(r) = idx.first_row(c) {
+                    targets.push(r);
+                }
+            }
+        }
         targets.sort_unstable();
         targets.dedup();
         targets

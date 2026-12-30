@@ -20,6 +20,7 @@ use unicode_width::UnicodeWidthChar;
 
 use super::commit::{RowKind, file_path};
 use super::{App, DiffRow, Mode};
+use crate::session::WORKING;
 use crate::vcs::LineKind;
 
 /// The gutter marker.
@@ -51,6 +52,17 @@ pub(super) fn made_on(c: &Comment, commit: &str, working: bool, base: Option<&st
     }
 }
 
+/// The commits `c` was made on, as [`made_on`] has it (the working copy
+/// is [`WORKING`]): its own, and for a removed line of the working copy's
+/// base `base` the working copy too.
+pub(super) fn made_on_keys<'a>(c: &'a Comment, base: Option<&str>) -> [Option<&'a str>; 2] {
+    let Some(rev) = &c.rev else {
+        return [Some(WORKING), None];
+    };
+    let on_base = c.side == Some(Side::Old) && base == Some(rev.commit.as_str());
+    [Some(&rev.commit), on_base.then_some(WORKING)]
+}
+
 impl App {
     /// Open the batch for the repo root; a failure leaves the status.
     pub(super) fn review_open(&mut self) {
@@ -68,26 +80,30 @@ impl App {
 
     /// Re-read the batch now; errors go to the status line.
     pub(super) fn review_reload(&mut self) {
+        self.review_read(Review::reload);
+    }
+
+    fn review_read(&mut self, read: fn(&mut Review) -> std::io::Result<bool>) {
         if let Some(r) = &mut self.review
-            && let Err(e) = r.reload()
+            && let Err(e) = read(r)
         {
             let msg = format!("review: {e}");
             self.set_status(msg);
         }
     }
 
-    /// From the tick: re-read the batch at most once per [`REVIEW_POLL`].
+    /// From the tick: poll the batch at most once per [`REVIEW_POLL`].
     pub(super) fn review_tick(&mut self, now: Instant) {
         if self.review.is_none() || self.review_polled.is_some_and(|t| now < t + REVIEW_POLL) {
             return;
         }
         self.review_polled = Some(now);
-        self.review_reload();
+        self.review_read(Review::poll_reload);
         self.picker_refresh();
     }
 
     /// Comments made on the displayed commit.
-    fn comments_here(&self) -> Vec<&Comment> {
+    pub(crate) fn comments_here(&self) -> Vec<&Comment> {
         let (Some(r), Some(id)) = (&self.review, self.commit_id()) else {
             return Vec::new();
         };
@@ -146,6 +162,18 @@ impl App {
         n.is_some_and(|n| (c.lines.0..=c.lines.1).contains(&n))
     }
 
+    /// Whether any of `cs` marks row `row` of `rows` (see
+    /// [`App::row_in_side`]). Drawing asks this of the rows it paints only.
+    pub(crate) fn row_marked(
+        &self,
+        rows: &[DiffRow],
+        side: Option<Side>,
+        row: usize,
+        cs: &[&Comment],
+    ) -> bool {
+        cs.iter().any(|c| self.row_in_side(rows, side, row, c))
+    }
+
     /// Comments on the displayed commit that cover diff row `row`.
     pub fn comments_at(&self, row: usize) -> Vec<&Comment> {
         self.comments_here()
@@ -160,8 +188,9 @@ impl App {
         if cs.is_empty() {
             return Vec::new();
         }
-        (0..self.commit_rows().len())
-            .filter(|&r| cs.iter().any(|c| self.row_in(r, c)))
+        let (rows, side) = (self.commit_rows(), self.split_side());
+        (0..rows.len())
+            .filter(|&r| self.row_marked(rows, side, r, &cs))
             .collect()
     }
 
@@ -173,7 +202,7 @@ impl App {
             return Vec::new();
         }
         (0..rows.len())
-            .filter(|&r| cs.iter().any(|c| self.row_in_side(rows, Some(side), r, c)))
+            .filter(|&r| self.row_marked(rows, Some(side), r, &cs))
             .collect()
     }
 

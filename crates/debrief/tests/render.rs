@@ -624,3 +624,143 @@ fn an_empty_subject_hides_the_header() {
     assert!(!text(&buf, 0).contains("c0ffee00"));
     assert_eq!(row_of(&buf, "a.txt"), 0, "the diff takes the row");
 }
+
+/// Drawing marks only the rows it paints; they are the rows a scan of the
+/// whole diff marks, wherever the view is scrolled, unified, wrapped and
+/// side by side.
+#[test]
+fn painted_review_markers_match_a_full_scan() {
+    use debrief_review::{Comment, Rev, Review, Side};
+
+    // Rows 0..90 by (old, new): context, removed and added lines, each
+    // text unique and long enough to wrap.
+    let (mut old, mut new) = (0, 0);
+    let lines: Vec<DiffLine> = (0..90)
+        .map(|i| {
+            let kind = match i % 6 {
+                1 => LineKind::Removed,
+                2 | 3 => LineKind::Added,
+                _ => LineKind::Context,
+            };
+            old += u32::from(kind != LineKind::Added);
+            new += u32::from(kind != LineKind::Removed);
+            DiffLine {
+                kind,
+                old: (kind != LineKind::Added).then_some(old),
+                new: (kind != LineKind::Removed).then_some(new),
+                text: format!(
+                    "<{i:02}> {}",
+                    "word ".repeat(if i % 4 == 0 { 50 } else { 1 })
+                ),
+                no_newline: false,
+            }
+        })
+        .collect();
+    let rev = |commit: &str| Rev {
+        commit: commit.into(),
+        change: None,
+        summary: None,
+        branch: None,
+    };
+    let here = "c0ffee0000000000000000000000000000000000";
+    let on = |path: &str, side, lines| Comment::on_diff(path, rev(here), side, lines, "", "b");
+    let mut file_comment = Comment::on_file("new.rs", 40..=40, "", "no side");
+    file_comment.rev = Some(rev(here));
+    let mut comments = vec![
+        on("new.rs", Side::New, 2..=2),
+        on("new.rs", Side::New, 20..=24),
+        on("old.rs", Side::Old, 5..=5),
+        on("old.rs", Side::Old, 50..=55),
+        // Not marked: the old side of the new name, another file, commit.
+        on("new.rs", Side::Old, 70..=70),
+        on("other.rs", Side::New, 60..=60),
+        Comment::on_diff("new.rs", rev("beef"), Side::New, 65..=65, "", "b"),
+        file_comment,
+    ];
+    for (i, c) in comments.iter_mut().enumerate() {
+        c.id = i as u64 + 1;
+    }
+
+    for (split, wrap) in [(false, false), (false, true), (true, false)] {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("repo");
+        std::fs::create_dir(&root).unwrap();
+        let cache = tmp.path().join("cache");
+        Review::open(&cache, &root)
+            .unwrap()
+            .restore(&comments)
+            .unwrap();
+        let fake = Fake {
+            root,
+            diff: CommitDiff {
+                message: String::new(),
+                files: vec![file(Some("old.rs"), Some("new.rs"), lines.clone())],
+            },
+            summary: "s".into(),
+        };
+        let mut opts = StartOptions::new(cache);
+        opts.config.render.highlight = false;
+        opts.config.view.header = false;
+        opts.config.view.sidebar = debrief::app::config::SidebarShow::Never;
+        opts.config.view.wrap = wrap;
+        opts.config.view.split_min_width = 60;
+        if split {
+            opts.config.view.layout = debrief::app::config::Layout::Split;
+        }
+        let (w, h) = (120, 14);
+        let mut app = App::new(Box::new(fake), opts).unwrap();
+        app.event(debrief::app::AppEvent::Resize(w, h));
+        app.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(app.commit_split(), split, "{}", app.status());
+
+        // The marked rows of each pane, and its first column.
+        let panes = if split {
+            let (l, r) = app.split_panes(ratatui::layout::Rect::new(0, 0, w, h - 1));
+            vec![
+                (
+                    l.x,
+                    l.right(),
+                    app.split_rows(Side::Old).to_vec(),
+                    app.split_marked_rows(Side::Old),
+                ),
+                (
+                    r.x,
+                    r.right(),
+                    app.split_rows(Side::New).to_vec(),
+                    app.split_marked_rows(Side::New),
+                ),
+            ]
+        } else {
+            vec![(0, w, app.commit_rows().to_vec(), app.review_marked_rows())]
+        };
+        assert!(panes.iter().all(|p| p.3.len() > 5), "comments mark rows");
+
+        let mut seen = vec![std::collections::BTreeSet::new(); panes.len()];
+        for _ in 0..app.commit_rows().len() {
+            let buf = draw(&mut app, w, h);
+            for (p, (x, end, rows, marked)) in panes.iter().enumerate() {
+                for y in 0..h - 1 {
+                    let s: String = (*x..*end).map(|x| buf[(x, y)].symbol()).collect();
+                    let row = s.find('<').map(|at| {
+                        let tag = &s[at..at + 4];
+                        rows.iter().position(|r| r.text.starts_with(tag)).unwrap()
+                    });
+                    // Only a row's first screen line has its tag.
+                    let want = row.is_some_and(|r| marked.contains(&r));
+                    assert_eq!(
+                        s.starts_with('●'),
+                        want,
+                        "split {split} wrap {wrap} pane {p} screen row {y}: {s}"
+                    );
+                    if want {
+                        seen[p].extend(row);
+                    }
+                }
+            }
+            keys(&mut app, "j");
+        }
+        for (p, (.., marked)) in panes.iter().enumerate() {
+            assert_eq!(seen[p].iter().copied().collect::<Vec<_>>(), *marked);
+        }
+    }
+}

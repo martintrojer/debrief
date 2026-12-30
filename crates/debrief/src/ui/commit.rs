@@ -18,6 +18,7 @@ use crate::app::split::spans_both;
 use crate::app::{App, DiffRow, Focus, Mode, RowKind};
 use crate::theme::Palette;
 use crate::vcs::LineKind;
+use debrief_review::Comment;
 use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
@@ -109,6 +110,7 @@ pub(super) fn draw(frame: &mut Frame, app: &App, area: Rect) {
     let num_w = app.commit_num_width();
     let cur = app.commit_cursor();
     let focused = app.focus() == Focus::Diff || app.mode() != Mode::Normal;
+    let comments = app.comments_here();
     let pane = Pane {
         rows,
         hscroll: app.commit_scroll().1,
@@ -117,8 +119,7 @@ pub(super) fn draw(frame: &mut Frame, app: &App, area: Rect) {
         caret: focused.then_some(cur),
         // A comment being typed keeps its rows highlighted.
         sel: app.selection_rows().or(app.comment_rows()),
-        marks: app.review_gutter(),
-        marked: app.review_marked_rows(),
+        comments: &comments,
         gutter: Box::new(|r: &DiffRow| gutter(app, r, num_w)),
         gutter_w: gutter_width(num_w),
         side: None,
@@ -187,9 +188,8 @@ pub(super) struct Pane<'a> {
     /// Where the cursor cell is drawn (focused, on this pane).
     pub caret: Option<crate::app::Cursor>,
     pub sel: Option<(usize, usize)>,
-    /// Columns of the marker gutter.
-    pub marks: usize,
-    pub marked: Vec<usize>,
+    /// The open commit's review comments: with any, a marker column.
+    pub comments: &'a [&'a Comment],
     pub gutter: Gutter<'a>,
     /// Columns of `gutter` and the sign.
     pub gutter_w: usize,
@@ -229,7 +229,8 @@ pub(super) fn draw_row(
     seg: Seg,
 ) {
     let pal = &app.theme().palette;
-    let text_w = (rect.width as usize).saturating_sub(p.gutter_w + p.marks);
+    let marks = usize::from(!p.comments.is_empty());
+    let text_w = (rect.width as usize).saturating_sub(p.gutter_w + marks);
     let shown_w = seg.to.map_or(text_w, |to| (to - seg.from).min(text_w));
     let selected = p.sel.is_some_and(|(lo, hi)| (lo..=hi).contains(&i));
     let bg = if selected {
@@ -250,8 +251,8 @@ pub(super) fn draw_row(
     };
     let caret = p.caret.filter(|c| c.row == i && p.sel.is_none());
     let mut spans = Vec::new();
-    if p.marks > 0 {
-        let m = if seg.first && p.marked.binary_search(&i).is_ok() {
+    if marks > 0 {
+        let m = if seg.first && app.row_marked(p.rows, p.side, i, p.comments) {
             MARKER.to_string()
         } else {
             " ".to_string()

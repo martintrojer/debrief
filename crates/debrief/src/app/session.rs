@@ -20,7 +20,7 @@
 //! commits it belongs to that have a session, restoring their comments
 //! first.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io;
 
 use debrief_review::{Comment, Review, Side};
@@ -84,7 +84,7 @@ pub(super) struct Sessions {
     /// Mode to go back to when the quit prompt is cancelled.
     quit_from: Mode,
     /// Unreadable session files already reported (once per run).
-    reported: std::collections::HashSet<String>,
+    reported: HashSet<String>,
     /// git: the working copy's session waits for its row, read on a worker
     /// after a branch switch; the working-copy request it waits on.
     pending_working: Option<u64>,
@@ -597,15 +597,30 @@ impl App {
         }
     }
 
+    /// The keys whose [`App::batch_comments`] are not empty, found in one
+    /// pass over the batch.
+    fn commented_keys(&self) -> HashSet<&str> {
+        let Some(r) = &self.review else {
+            return HashSet::new();
+        };
+        let base = self.working_base_id();
+        r.comments()
+            .iter()
+            .flat_map(|c| super::review::made_on_keys(c, base.as_deref()))
+            .flatten()
+            .collect()
+    }
+
     /// Commits with unsaved review work, in no particular order.
     fn unsaved(&self) -> Vec<String> {
+        let commented = self.commented_keys();
         let mut out: Vec<String> = self
             .sessions
             .visits
             .iter()
             .filter(|(k, v)| {
                 let has_session = self.sessions.saved.contains_key(*k);
-                let has_comments = !self.batch_comments(k).is_empty();
+                let has_comments = commented.contains(k.as_str());
                 (v.dirty && (has_session || has_comments)) || (has_comments && !has_session)
             })
             .map(|(k, _)| k.clone())
@@ -942,5 +957,40 @@ impl App {
             Err(e) => format!("session not deleted: {e}"),
         };
         self.set_status(msg);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::review::made_on_keys;
+    use debrief_review::Rev;
+
+    #[test]
+    fn made_on_keys_agrees_with_belongs() {
+        let ids = ["aaa", "bbb", WORKING];
+        let revs = [None, Some("aaa"), Some("bbb")];
+        for rev in revs {
+            for side in [None, Some(Side::Old), Some(Side::New)] {
+                let mut c = Comment::on_file("f", 1..=1, "", "b");
+                c.side = side;
+                c.rev = rev.map(|commit| Rev {
+                    commit: commit.into(),
+                    change: None,
+                    summary: None,
+                    branch: None,
+                });
+                for base in [None, Some("aaa"), Some("bbb")] {
+                    let keys = made_on_keys(&c, base);
+                    for key in ids {
+                        assert_eq!(
+                            keys.contains(&Some(key)),
+                            belongs(key, &c, base),
+                            "rev {rev:?} side {side:?} base {base:?} key {key}"
+                        );
+                    }
+                }
+            }
+        }
     }
 }

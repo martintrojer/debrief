@@ -495,7 +495,7 @@ mod tests {
                 row
             })
             .collect();
-        a.all_rows = rows.clone();
+        *a.all_rows = rows.clone();
         for len in [0, 1, rows.len()] {
             a.rows = rows[..len].to_vec();
             for (pattern, hits) in [

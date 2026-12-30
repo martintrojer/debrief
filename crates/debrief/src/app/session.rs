@@ -20,7 +20,7 @@
 //! commits it belongs to that have a session, restoring their comments
 //! first.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io;
 
 use debrief_review::{Comment, Review, Side};
@@ -78,8 +78,10 @@ pub(super) struct Restore {
 #[derive(Debug)]
 pub(super) struct Sessions {
     store: Store,
-    /// The sessions on disk, by key (commit ID or [`WORKING`]).
+    /// Sessions read from disk, by key (commit ID or [`WORKING`]).
     saved: HashMap<String, Session>,
+    /// Log keys already checked for a session, including absent files.
+    checked: HashSet<String>,
     visits: HashMap<String, Visit>,
     /// Mode to go back to when the quit prompt is cancelled.
     quit_from: Mode,
@@ -95,6 +97,7 @@ impl Sessions {
         Sessions {
             store,
             saved: HashMap::new(),
+            checked: HashSet::new(),
             visits: HashMap::new(),
             quit_from: Mode::Normal,
             reported: Default::default(),
@@ -231,16 +234,40 @@ pub enum QuitChoice {
 }
 
 impl App {
-    /// Read the repo's sessions; each unreadable file is skipped and
-    /// reported once per run.
-    pub(super) fn sessions_load(&mut self) {
-        let (list, errors) = self.sessions.store.list();
-        self.sessions.saved = list.into_iter().map(|s| (s.commit.clone(), s)).collect();
-        let errors: Vec<String> = errors
+    /// Load markers for the log's newly listed rows, including rows hidden
+    /// by a filter. Check the working copy even if its row is still loading.
+    pub(super) fn sessions_load_rows(&mut self) {
+        let keys = self
+            .all_rows
+            .iter()
+            .filter(|r| !super::is_fold_more(&r.info.commit))
+            .map(|r| session_key(r.working, &r.info.commit))
+            .chain(std::iter::once(WORKING));
+        let mut errors = Vec::new();
+        for key in keys {
+            if self.sessions.checked.contains(key) {
+                continue;
+            }
+            self.sessions.checked.insert(key.to_string());
+            match self.sessions.store.load(key) {
+                Ok(Some(s)) => {
+                    self.sessions.saved.insert(key.to_string(), s);
+                }
+                Ok(None) => {}
+                Err(e) => errors.push(e),
+            }
+        }
+        self.sessions_report(errors);
+    }
+
+    /// Report each skipped session once per run.
+    fn sessions_report(&mut self, errors: Vec<io::Error>) {
+        let mut errors: Vec<String> = errors
             .into_iter()
             .map(|e| e.to_string())
             .filter(|e| self.sessions.reported.insert(e.clone()))
             .collect();
+        errors.sort_unstable();
         if let Some(e) = errors.first() {
             let more = match errors.len() {
                 1 => String::new(),
@@ -427,7 +454,7 @@ impl App {
     /// Re-read the session of `key` into the cache (`None`, and out of
     /// the cache, when its file is gone). A file that isn't a session
     /// (not JSON, another version or root) counts as none, as in
-    /// [`App::sessions_load`]: a save replaces it.
+    /// the session picker: a save replaces it.
     fn session_reread(&mut self, key: &str) -> io::Result<Option<Session>> {
         let s = match self.sessions.store.load(key) {
             Err(e) if e.kind() == io::ErrorKind::InvalidData => None,
@@ -710,23 +737,31 @@ impl App {
         Ok(())
     }
 
-    /// Comments `ids` were sent or copied by debrief: the sessions, re-read
-    /// from the store, mark them sent, and every dirty bit clears. Called
-    /// before the comments leave the batch; when the sessions can't be
-    /// read (a file that isn't a session is skipped) or written it stops,
+    /// Mark the exported comments in the saved sessions before removing
+    /// them from the batch. The in-memory review is still the snapshot
+    /// used for export. If a candidate session can't be read or written,
     /// the dirty bits stay and the caller keeps the batch.
     pub(super) fn session_sent(&mut self, ids: &[u64]) -> std::io::Result<()> {
-        let now = session::now();
-        let (list, errors) = self.sessions.store.list();
-        if let Some(e) = errors
-            .into_iter()
-            .find(|e| e.kind() != io::ErrorKind::InvalidData)
-        {
-            return Err(e);
+        let ids: HashSet<u64> = ids.iter().copied().collect();
+        // A working-copy session can also hold old-side comments whose
+        // revision names its base at the time of the save.
+        let mut keys = BTreeSet::from([WORKING.to_string()]);
+        if let Some(r) = &self.review {
+            keys.extend(r.comments().iter().filter_map(|c| {
+                let rev = c.rev.as_ref()?;
+                ids.contains(&c.id).then(|| rev.commit.clone())
+            }));
         }
-        self.sessions.saved = list.iter().map(|s| (s.commit.clone(), s.clone())).collect();
+
+        // Check every candidate for read errors before writing any.
+        let mut list = Vec::new();
+        for key in keys {
+            if let Some(s) = self.session_reread(&key)? {
+                list.push(s);
+            }
+        }
+        let now = session::now();
         for mut s in list {
-            let k = s.commit.clone();
             let mut changed = false;
             for c in s.comments.iter_mut() {
                 if c.sent.is_none() && ids.contains(&c.comment.id) {
@@ -736,7 +771,7 @@ impl App {
             }
             if changed {
                 self.sessions.store.save(&s)?;
-                self.sessions.saved.insert(k, s);
+                self.sessions.saved.insert(s.commit.clone(), s);
             }
         }
         for v in self.sessions.visits.values_mut() {
@@ -878,7 +913,9 @@ impl App {
 
     /// `<leader>rs`: re-read the sessions and list them.
     pub(super) fn session_list(&mut self) {
-        self.sessions_load();
+        let (list, errors) = self.sessions.store.list();
+        self.sessions.saved = list.into_iter().map(|s| (s.commit.clone(), s)).collect();
+        self.sessions_report(errors);
         self.picker_open_kind(super::picker::PickerKind::Sessions);
     }
 

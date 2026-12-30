@@ -592,7 +592,6 @@ impl App {
         if app.working_pending() && first_unseen.is_none() {
             app.startup_working_request = Some(app.working_request);
         }
-        app.sessions_load();
         let due = std::mem::take(&mut app.bubbles_due);
         if app.sender.is_some() {
             app.bubbles_request(due);

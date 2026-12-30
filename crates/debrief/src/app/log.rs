@@ -536,6 +536,7 @@ impl App {
     /// lack: open folds' contents and merge sizes.
     pub(super) fn set_rows(&mut self, commits: Vec<CommitInfo>) {
         self.all_rows = self.splice(commits);
+        self.sessions_load_rows();
         // A kept filter narrows the new list too; the caller places the
         // cursor. The commit list's cursor stays on its commit.
         let keep = self.rows.get(self.cursor).map(|r| r.info.commit.clone());

@@ -15,8 +15,16 @@
 //! path always counts. Paths are judged as named, never through a final
 //! symlink. A change to an active ignore file rebuilds the rules and
 //! counts. A change to the index marks the tracked set stale.
+//!
+//! The rules start from the `.gitignore`s in the index, so no directory is
+//! listed. Untracked ones are picked up from the dirs above each event's
+//! path, before that path is judged.
 
 use std::collections::{HashMap, HashSet};
+#[cfg(unix)]
+use std::ffi::OsStr;
+#[cfg(unix)]
+use std::os::unix::ffi::OsStrExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
@@ -311,8 +319,9 @@ pub struct TreeFilter {
     /// when they are symlinks: rooted at `root`.
     global: Vec<PathBuf>,
     rules: Rules,
-    /// Tracked files and every directory holding one (absolute).
-    tracked: HashSet<PathBuf>,
+    /// Tracked files and every directory holding one (absolute); `None`
+    /// until `git ls-files` first succeeds.
+    tracked: Option<HashSet<PathBuf>>,
     tracked_stale: bool,
 }
 
@@ -354,8 +363,8 @@ impl TreeFilter {
             }
         }
         let mut f = TreeFilter {
-            rules: Rules::build(&root, &git_dir, &global),
-            tracked: HashSet::new(),
+            rules: Rules::new(&root, &global),
+            tracked: None,
             tracked_stale: true,
             root,
             git_dir,
@@ -363,7 +372,30 @@ impl TreeFilter {
             global,
         };
         f.refresh_tracked();
+        f.load_nested();
         Ok(f)
+    }
+
+    /// Reread every ignore file. A stale tracked set will do: a `.gitignore`
+    /// it lacks is loaded when an event below its dir is judged.
+    fn rebuild_rules(&mut self) {
+        self.rules = Rules::new(&self.root, &self.global);
+        self.load_nested();
+    }
+
+    /// Load the root's `.gitignore`, which applies to every path, and the
+    /// tracked ones. If git never listed the index, search the working tree.
+    fn load_nested(&mut self) {
+        let Some(tracked) = &self.tracked else {
+            self.rules.load_tree(&self.root, &self.git_dir);
+            return;
+        };
+        self.rules.load_dir(&self.root, &self.root);
+        for p in tracked {
+            if p.file_name().is_some_and(|n| n == ".gitignore") {
+                self.rules.load_above(&self.root, p);
+            }
+        }
     }
 
     fn refresh_tracked(&mut self) {
@@ -381,10 +413,7 @@ impl TreeFilter {
             && o.status.success()
         {
             let mut tracked = HashSet::new();
-            for p in String::from_utf8_lossy(&o.stdout).split('\0') {
-                if p.is_empty() {
-                    continue;
-                }
+            for p in o.stdout.split(|b| *b == 0).filter_map(index_path) {
                 let abs = self.root.join(p);
                 for a in abs.ancestors() {
                     if a == self.root || !tracked.insert(a.to_path_buf()) {
@@ -392,7 +421,7 @@ impl TreeFilter {
                     }
                 }
             }
-            self.tracked = tracked;
+            self.tracked = Some(tracked);
             self.tracked_stale = false;
         }
     }
@@ -401,17 +430,7 @@ impl TreeFilter {
         if self.tracked_stale {
             self.refresh_tracked();
         }
-        self.tracked.contains(path)
-    }
-
-    fn is_ignore_file(&self, path: &Path) -> bool {
-        self.global.iter().any(|g| g == path)
-            || (path.file_name().is_some_and(|n| n == ".gitignore")
-                && path.starts_with(&self.root)
-                && !path.starts_with(&self.git_dir)
-                && path
-                    .parent()
-                    .is_some_and(|dir| !self.rules.ignored(&self.root, dir, true)))
+        self.tracked.as_ref().is_some_and(|t| t.contains(path))
     }
 
     /// Whether a change to `path` should refresh the working copy. The
@@ -424,9 +443,9 @@ impl TreeFilter {
         } else {
             canon_parent(path)
         };
-        if self.is_ignore_file(path) {
+        if self.global.contains(path) {
             // New rules may hide or reveal untracked files: refresh too.
-            self.rules = Rules::build(&self.root, &self.git_dir, &self.global);
+            self.rebuild_rules();
             return true;
         }
         if path.starts_with(&self.git_dir) {
@@ -438,11 +457,17 @@ impl TreeFilter {
         if !path.starts_with(&self.root) {
             return false;
         }
-        // An event for a `.gitignore` can be lost: inotify watches a new
-        // dir only once it sees the dir appear, so a file written straight
-        // after `mkdir` goes unseen. Check the dirs on the way to `path`.
-        if self.rules.stale_for(&self.root, path) {
-            self.rules = Rules::build(&self.root, &self.git_dir, &self.global);
+        // The rules may lack an untracked `.gitignore`. An event for one can
+        // also be lost: inotify watches a new dir only once it sees the dir
+        // appear, so a file written straight after `mkdir` goes unseen.
+        self.rules.load_above(&self.root, path);
+        if path.file_name().is_some_and(|n| n == ".gitignore")
+            && path
+                .parent()
+                .is_some_and(|dir| !self.rules.ignored(&self.root, dir, true))
+        {
+            self.rebuild_rules();
+            return true;
         }
         // git sees a symlink as a file, wherever it points.
         let is_dir = path.symlink_metadata().is_ok_and(|m| m.is_dir());
@@ -454,63 +479,78 @@ impl TreeFilter {
 }
 
 impl Rules {
-    fn build(root: &Path, git_dir: &Path, global: &[PathBuf]) -> Rules {
-        let mut nested = HashMap::new();
-        // Prune excluded directories using the same repo-wide sources as the filter.
-        let mut walk = ignore::WalkBuilder::new(root);
-        walk.hidden(false)
-            .ignore(false)
-            .parents(false)
-            .git_global(false)
-            .git_exclude(false)
-            .require_git(false)
-            .current_dir(root)
-            .filter_entry({
-                let git_dir = git_dir.to_path_buf();
-                move |e| !e.path().starts_with(&git_dir) && e.file_name() != ".git"
-            });
+    /// The repo-wide rules alone; the `load_*` methods add the nested ones.
+    fn new(root: &Path, global: &[PathBuf]) -> Rules {
         let mut b = GitignoreBuilder::new(root);
         for g in global {
             if g.is_file() {
-                let _ = walk.add_ignore(g);
                 let _ = b.add(g);
             }
         }
-        for e in walk.build().flatten() {
-            if e.file_type().is_some_and(|t| t.is_dir())
-                && let Some(file) = gitignore_in(e.path())
-            {
-                // The walk can filter out a .gitignore that ignores itself.
-                let (gi, _) = Gitignore::new(&file);
-                nested.insert(e.into_path(), gi);
-            }
-        }
         Rules {
-            nested,
+            nested: HashMap::new(),
             global: b.build().unwrap_or_else(|_| Gitignore::empty()),
         }
     }
 
-    /// Whether a `.gitignore` between `root` and `path` appeared or went
-    /// away since these rules were built.
-    fn stale_for(&self, root: &Path, path: &Path) -> bool {
-        let ancestors: Vec<_> = path
+    /// Bring the `.gitignore`s of the dirs from `root` down to `path`'s
+    /// parent up to date: load those that appeared, drop those that went
+    /// away. One already loaded is not reread.
+    fn load_above(&mut self, root: &Path, path: &Path) {
+        let dirs: Vec<_> = path
             .ancestors()
             .skip(1)
             .take_while(|d| d.starts_with(root))
             .collect();
-        for dir in ancestors.into_iter().rev() {
-            // Git skips ignore files in excluded directories. Check from
-            // the root so changed outer rules get noticed before pruning.
-            if self.ignored_entry(root, dir, true) {
-                return false;
-            }
-            let known = self.nested.contains_key(dir);
-            if known != gitignore_in(dir).is_some() {
-                return true;
+        let mut active = true;
+        for dir in dirs.into_iter().rev() {
+            active = active && self.load_dir(root, dir);
+            if !active {
+                self.nested.remove(dir);
             }
         }
-        false
+    }
+
+    /// Load every active `.gitignore` under `root` by listing each dir.
+    fn load_tree(&mut self, root: &Path, git_dir: &Path) {
+        let mut dirs = vec![root.to_path_buf()];
+        while let Some(dir) = dirs.pop() {
+            if dir == git_dir || !self.load_dir(root, &dir) {
+                continue;
+            }
+            let Ok(entries) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            dirs.extend(
+                entries
+                    .flatten()
+                    .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+                    .map(|e| e.path()),
+            );
+        }
+    }
+
+    /// Bring `dir`'s own `.gitignore` up to date, given that git reads its
+    /// parent's. False if git reads none in `dir` or below: it is excluded,
+    /// a git dir, a symlink or gone.
+    fn load_dir(&mut self, root: &Path, dir: &Path) -> bool {
+        if dir.file_name().is_some_and(|n| n == ".git")
+            || !dir.symlink_metadata().is_ok_and(|m| m.is_dir())
+            || self.ignored_entry(root, dir, true)
+        {
+            return false;
+        }
+        match gitignore_in(dir) {
+            None => {
+                self.nested.remove(dir);
+            }
+            Some(file) if !self.nested.contains_key(dir) => {
+                self.nested
+                    .insert(dir.to_path_buf(), Gitignore::new(file).0);
+            }
+            Some(_) => {}
+        }
+        true
     }
 
     /// Git stops at the first excluded directory on the way to the path.
@@ -552,6 +592,18 @@ fn gitignore_in(dir: &Path) -> Option<PathBuf> {
         .then_some(path)
 }
 
+/// A path as `git ls-files -z` prints it: raw bytes, never decoded lossily,
+/// which could name another file. `None` if empty or not representable.
+fn index_path(bytes: &[u8]) -> Option<&Path> {
+    if bytes.is_empty() {
+        return None;
+    }
+    #[cfg(unix)]
+    return Some(Path::new(OsStr::from_bytes(bytes)));
+    #[cfg(not(unix))]
+    return std::str::from_utf8(bytes).ok().map(Path::new);
+}
+
 /// git's default `core.excludesFile`: `$XDG_CONFIG_HOME/git/ignore`, else
 /// `~/.config/git/ignore`.
 fn default_excludes() -> Option<PathBuf> {
@@ -579,4 +631,254 @@ fn git_line(root: &Path, args: &[&str]) -> Result<Option<String>> {
     let text = String::from_utf8(out.stdout).context("git output is not UTF-8")?;
     let line = text.strip_suffix('\n').unwrap_or(&text);
     Ok((!line.is_empty()).then(|| line.to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn git(dir: &Path, args: &[&str]) {
+        let out = Command::new(crate::vcs::git_program())
+            .arg("-C")
+            .arg(dir)
+            .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+            .args(["-c", "maintenance.auto=false", "-c", "gc.auto=0"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{args:?}: {out:?}");
+    }
+
+    fn write(root: &Path, path: &str, text: &str) {
+        let p = root.join(path);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, text).unwrap();
+    }
+
+    /// A git repo at `<tmp>/repo` with `files`, all of them staged.
+    fn repo(files: &[(&str, &str)]) -> (tempfile::TempDir, PathBuf) {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap().join("repo");
+        std::fs::create_dir(&root).unwrap();
+        git(&root, &["init", "-q"]);
+        // Not the host's own excludes.
+        git(&root, &["config", "core.excludesFile", "/dev/null"]);
+        for (p, text) in files {
+            write(&root, p, text);
+        }
+        git(&root, &["add", "-f", "."]);
+        (tmp, root)
+    }
+
+    /// The dirs whose `.gitignore` is loaded, relative to the root.
+    fn loaded(f: &TreeFilter) -> Vec<String> {
+        let rel = |d: &PathBuf| d.strip_prefix(&f.root).unwrap().display().to_string();
+        let mut v: Vec<_> = f.rules.nested.keys().map(rel).collect();
+        v.sort();
+        v
+    }
+
+    #[test]
+    fn tracked_gitignores_come_from_the_index() {
+        let odd = "sp ace/q\"uo\nte/é*[x]";
+        let (_tmp, root) = repo(&[
+            (".gitignore", "*.log\nbuild/\n"),
+            ("sub/.gitignore", "*.gen\n!keep.log\n"),
+            (&format!("{odd}/.gitignore"), "*.odd\n"),
+            // Tracked, but git reads no rules inside an ignored dir.
+            ("build/.gitignore", "!*\n"),
+            // Tracked, but gone from the working tree.
+            ("gone/.gitignore", "*\n"),
+        ]);
+        std::fs::remove_file(root.join("gone/.gitignore")).unwrap();
+        let mut f = TreeFilter::new(&root).unwrap();
+        assert_eq!(loaded(&f), ["", odd, "sub"]);
+        for (path, relevant) in [
+            ("a.log", false),
+            ("a.gen", true),
+            ("sub/a.gen", false),
+            ("sub/a.log", false),
+            ("sub/deep/a.gen", false),
+            ("sub/keep.log", true),
+            ("keep.log", false),
+            ("build/a", false),
+            ("gone/a", true),
+            (&format!("{odd}/a.odd"), false),
+            (&format!("{odd}/a"), true),
+        ] {
+            assert_eq!(f.is_relevant(&root.join(path)), relevant, "{path:?}");
+        }
+        assert_eq!(loaded(&f), ["", odd, "sub"]);
+    }
+
+    #[test]
+    fn untracked_gitignores_apply_without_an_event() {
+        let (_tmp, root) = repo(&[(".gitignore", "*.log\nbuild/\n"), ("sub/a", "a\n")]);
+        write(&root, "sub/.gitignore", "*.gen\n!keep.log\n");
+        write(&root, "sub/deep/.gitignore", "!b.gen\n");
+        write(&root, "build/x/.gitignore", "!*\n");
+        let mut f = TreeFilter::new(&root).unwrap();
+        assert!(!f.is_relevant(&root.join("sub/a.gen")));
+        assert!(f.is_relevant(&root.join("sub/keep.log")));
+        assert!(f.is_relevant(&root.join("sub/deep/b.gen")));
+        assert!(!f.is_relevant(&root.join("build/x/y")));
+        assert_eq!(loaded(&f), ["", "sub", "sub/deep"]);
+
+        // An edit seen as an event is reread, still untracked.
+        write(&root, "sub/.gitignore", "*.other\n");
+        assert!(f.is_relevant(&root.join("sub/.gitignore")));
+        assert!(f.is_relevant(&root.join("sub/a.gen")));
+        assert!(!f.is_relevant(&root.join("sub/a.other")));
+
+        // One that went away, or whose dir became ignored, without an event.
+        std::fs::remove_file(root.join("sub/deep/.gitignore")).unwrap();
+        assert!(!f.is_relevant(&root.join("sub/deep/b.other")));
+        assert_eq!(loaded(&f), ["", "sub"]);
+        write(&root, "sub/deep/.gitignore", "!b.other\n");
+        assert!(f.is_relevant(&root.join("sub/deep/b.other")));
+        write(&root, "sub/.gitignore", "deep/\n");
+        assert!(f.is_relevant(&root.join("sub/.gitignore")));
+        assert!(!f.is_relevant(&root.join("sub/deep/b.other")));
+        assert_eq!(loaded(&f), ["", "sub"]);
+    }
+
+    /// Tools write `*` into a generated dir (`.venv`, hook dirs): the file
+    /// ignores itself and still counts.
+    #[test]
+    fn a_gitignore_that_ignores_itself_applies() {
+        let (_tmp, root) = repo(&[("a", "a\n")]);
+        write(&root, "gen/.gitignore", "*\n");
+        let mut f = TreeFilter::new(&root).unwrap();
+        assert!(!f.is_relevant(&root.join("gen/x")));
+        assert!(!f.is_relevant(&root.join("gen/sub/x")));
+        assert!(f.is_relevant(&root.join("b")));
+    }
+
+    #[test]
+    fn a_symlinked_gitignore_or_dir_gives_no_rules() {
+        let (tmp, root) = repo(&[("a", "a\n")]);
+        write(tmp.path(), "out/.gitignore", "*\n");
+        std::os::unix::fs::symlink(tmp.path().join("out"), root.join("link")).unwrap();
+        std::fs::create_dir(root.join("sub")).unwrap();
+        std::os::unix::fs::symlink(
+            tmp.path().join("out/.gitignore"),
+            root.join("sub/.gitignore"),
+        )
+        .unwrap();
+        let mut f = TreeFilter::new(&root).unwrap();
+        assert!(f.is_relevant(&root.join("link/x")));
+        assert!(f.is_relevant(&root.join("sub/x")));
+        assert!(loaded(&f).is_empty());
+    }
+
+    #[test]
+    fn a_linked_worktree_uses_its_own_gitignores_and_the_shared_exclude() {
+        let (tmp, root) = repo(&[("sub/.gitignore", "*.gen\n")]);
+        git(&root, &["commit", "-qm", "c"]);
+        let wt = tmp.path().canonicalize().unwrap().join("wt");
+        git(&root, &["worktree", "add", "-q", wt.to_str().unwrap()]);
+        write(&root, ".git/info/exclude", "*.ex\n");
+        write(&root, "sub/.gitignore", "*.main\n");
+        write(&wt, "new/.gitignore", "*.new\n");
+        let mut f = TreeFilter::new(&wt).unwrap();
+        assert_eq!(loaded(&f), ["sub"]);
+        for (path, relevant) in [
+            ("sub/a.gen", false),
+            ("sub/a.main", true),
+            ("sub/a.ex", false),
+            ("new/a.new", false),
+            ("new/a.gen", true),
+        ] {
+            assert_eq!(f.is_relevant(&wt.join(path)), relevant, "{path}");
+        }
+    }
+
+    /// With an index git can't read, only the search of the working tree
+    /// finds the nested files. It prunes as git does.
+    #[test]
+    fn without_a_tracked_set_the_walk_finds_the_gitignores() {
+        let (_tmp, root) = repo(&[
+            (".gitignore", "*.log\nbuild/\n"),
+            (".ignore", "sub/\n"),
+            ("sub/.gitignore", "*.gen\n"),
+            ("sub/deep/.gitignore", "*\n"),
+            ("build/.gitignore", "!*\n"),
+        ]);
+        write(&root, ".git/index", "not an index");
+        let mut f = TreeFilter::new(&root).unwrap();
+        assert!(f.tracked.is_none(), "git ls-files fails");
+        // Before any event could load them.
+        assert_eq!(loaded(&f), ["", "sub", "sub/deep"]);
+        assert!(f.is_relevant(&root.join("a.gen")));
+        assert!(!f.is_relevant(&root.join("sub/a.gen")));
+
+        // Rereading the rules searches again.
+        write(&root, "sub/.gitignore", "*.other\n");
+        assert!(f.is_relevant(&root.join("sub/.gitignore")));
+        assert_eq!(loaded(&f), ["", "sub", "sub/deep"]);
+        assert!(f.is_relevant(&root.join("sub/a.gen")));
+    }
+
+    /// An ignore-file edit rereads the rules without listing the index;
+    /// a stale tracked set waits for the first path that needs it.
+    #[test]
+    fn an_ignore_file_edit_does_not_list_the_index() {
+        let (_tmp, root) = repo(&[(".gitignore", "*.log\n"), ("a.log", "a\n")]);
+        let mut f = TreeFilter::new(&root).unwrap();
+        write(&root, "b.log", "b\n");
+        git(&root, &["add", "-f", "b.log"]);
+        assert!(!f.is_relevant(&root.join(".git/index")));
+        write(&root, ".gitignore", "*.log\n*.tmp\n");
+        assert!(f.is_relevant(&root.join(".gitignore")));
+        assert!(f.tracked_stale, "the edit listed the index");
+        assert!(!f.is_relevant(&root.join("x.tmp")));
+        assert!(!f.tracked_stale);
+        assert!(f.is_relevant(&root.join("b.log")));
+    }
+
+    /// A lossy decode would turn the tracked path into its neighbour's.
+    #[cfg(unix)]
+    #[test]
+    fn a_non_utf8_index_path_does_not_name_another_file() {
+        let (_tmp, root) = repo(&[("a", "a\n")]);
+        // Straight into the index: macOS can't create such a file.
+        let blob = git_line(&root, &["hash-object", "-w", "a"])
+            .unwrap()
+            .unwrap();
+        let mut line = format!("100644 {blob}\t").into_bytes();
+        line.extend(b"raw-\xff/.gitignore\0");
+        let entry = root.with_file_name("entry");
+        std::fs::write(&entry, line).unwrap();
+        let ok = Command::new(crate::vcs::git_program())
+            .arg("-C")
+            .arg(&root)
+            .args(["update-index", "-z", "--index-info"])
+            .stdin(std::fs::File::open(&entry).unwrap())
+            .status()
+            .unwrap();
+        assert!(ok.success());
+        write(&root, "raw-\u{fffd}/.gitignore", "*\n");
+
+        let mut f = TreeFilter::new(&root).unwrap();
+        let raw = root.join(OsStr::from_bytes(b"raw-\xff/.gitignore"));
+        assert!(f.is_tracked(&raw));
+        assert!(!f.is_tracked(&root.join("raw-\u{fffd}/.gitignore")));
+        assert!(loaded(&f).is_empty());
+    }
+
+    /// An excluded dir hides what is below it from every later pattern, and
+    /// a tracked `.gitignore` in there gives no rules.
+    #[test]
+    fn a_negation_below_an_excluded_dir_is_dead() {
+        let (_tmp, root) = repo(&[
+            (".gitignore", "parent/\n!parent/child.txt\n"),
+            ("parent/.gitignore", "!*\n"),
+        ]);
+        let mut f = TreeFilter::new(&root).unwrap();
+        assert_eq!(loaded(&f), [""]);
+        assert!(!f.is_relevant(&root.join("parent/child.txt")));
+        // Tracked, so its edit counts, but it isn't read.
+        assert!(f.is_relevant(&root.join("parent/.gitignore")));
+        assert_eq!(loaded(&f), [""]);
+    }
 }

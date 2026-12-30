@@ -20,12 +20,13 @@
 //! the pane takes the rest; stacked, the pane takes 40% of the rows, half
 //! from [`STACKED_HALF_FROM`].
 
-use std::cell::Cell;
-use std::rc::Rc;
+use std::cell::{Cell, RefCell};
+use std::rc::{Rc, Weak};
 use std::time::{Duration, Instant};
 
 use ratatui::layout::{Constraint, Layout, Rect};
 
+use crate::ui::stat::StatLayout;
 use crate::vcs::{CommitStat, Context, Vcs, WorkingCopy, file_stats};
 
 use super::{App, AppEvent, Screen, WORKING_ID};
@@ -74,6 +75,13 @@ pub enum StatPane {
     Ready(Rc<CommitStat>),
 }
 
+#[derive(Debug)]
+struct CachedLayout {
+    stat: Weak<CommitStat>,
+    width: u16,
+    layout: Rc<StatLayout>,
+}
+
 /// Stats-pane state owned by [`App`].
 #[derive(Debug, Default)]
 pub(super) struct StatState {
@@ -92,6 +100,8 @@ pub(super) struct StatState {
     scroll: Option<(String, usize)>,
     /// The furthest the pane can scroll, as last drawn.
     max_scroll: Cell<usize>,
+    /// Layout of the most recently drawn stat, at the pane's inner width.
+    layout: RefCell<Option<CachedLayout>>,
 }
 
 impl StatState {
@@ -287,6 +297,24 @@ impl App {
         Some(StatPane::Loading)
     }
 
+    pub(crate) fn stat_layout(&self, stat: &Rc<CommitStat>, width: u16) -> Rc<StatLayout> {
+        let mut cache = self.stat.layout.borrow_mut();
+        let identity = Rc::downgrade(stat);
+        if let Some(cached) = cache.as_ref()
+            && cached.width == width
+            && cached.stat.ptr_eq(&identity)
+        {
+            return cached.layout.clone();
+        }
+        let layout = Rc::new(StatLayout::new(stat, width));
+        *cache = Some(CachedLayout {
+            stat: identity,
+            width,
+            layout: layout.clone(),
+        });
+        layout
+    }
+
     /// Time passes: once the cursor has rested on a commit for
     /// [`STAT_DELAY`], load its stat unless it is cached or loading.
     pub(super) fn stat_tick(&mut self, now: Instant) {
@@ -419,6 +447,21 @@ mod tests {
         assert_eq!(s.cache.len(), CACHE_SIZE);
         assert!(s.peek("0").is_some(), "used recently");
         assert!(s.peek("1").is_none(), "least recently used");
+    }
+
+    #[test]
+    fn stat_layout_tracks_width_and_stat_replacement() {
+        let (_tmp, mut app) = super::super::test_support::fake_app();
+        app.stat.put(WORKING_ID.into(), stat());
+        let initial = app.stat.peek(WORKING_ID).unwrap();
+        let wide = app.stat_layout(&initial, 120);
+        assert!(Rc::ptr_eq(&wide, &app.stat_layout(&initial, 120)));
+
+        let narrow = app.stat_layout(&initial, 59);
+        assert!(!Rc::ptr_eq(&narrow, &wide));
+        app.stat.put(WORKING_ID.into(), stat());
+        let refreshed = app.stat.peek(WORKING_ID).unwrap();
+        assert!(!Rc::ptr_eq(&narrow, &app.stat_layout(&refreshed, 59)));
     }
 
     #[test]

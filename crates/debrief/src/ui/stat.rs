@@ -2,6 +2,8 @@
 //! shows it: IDs, author, date, the full message, then `path | N ++--`
 //! per file and a summary line.
 
+use std::borrow::Cow;
+
 use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
@@ -9,7 +11,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Paragraph, Wrap};
 use unicode_width::UnicodeWidthStr;
 
-use crate::app::{App, StatPane, WORKING_ID, age};
+use crate::app::{App, Row, StatPane, WORKING_ID, age};
 use crate::theme::Palette;
 use crate::vcs::{CommitStat, FileStat};
 
@@ -81,10 +83,10 @@ pub fn summary(files: &[FileStat]) -> String {
     )
 }
 
-fn file_label(f: &FileStat) -> String {
+fn file_label(f: &FileStat) -> Cow<'_, str> {
     match &f.old_path {
-        Some(o) => format!("{o} → {}", f.path),
-        None => f.path.clone(),
+        Some(o) => Cow::Owned(format!("{o} → {}", f.path)),
+        None => Cow::Borrowed(&f.path),
     }
 }
 
@@ -109,126 +111,215 @@ fn fit_start(s: &str, w: usize) -> String {
     format!("…{body}{}", " ".repeat(w.saturating_sub(used)))
 }
 
-/// The `path | N ++--` rows for a pane `width` columns wide.
-pub fn file_lines(pal: &Palette, files: &[FileStat], width: usize) -> Vec<Line<'static>> {
-    let changed =
-        |f: &FileStat| u64::from(f.added.unwrap_or(0)) + u64::from(f.removed.unwrap_or(0));
-    let max = files.iter().map(changed).max().unwrap_or(0);
-    let num_w = files
-        .iter()
-        .map(|f| match f.added {
-            None => 3,
-            Some(_) => changed(f).to_string().len(),
-        })
-        .max()
-        .unwrap_or(1);
-    let path_w =
-        files
-            .iter()
-            .map(|f| file_label(f).width())
-            .max()
-            .unwrap_or(0)
-            // Leave the bar a third of the pane (or all it needs).
-            .min(width.saturating_sub(
-                num_w + 4 + usize::try_from(max).unwrap_or(usize::MAX).min(width / 3),
-            ))
-            .max(1);
-    let bar_w = width.saturating_sub(path_w + 3 + num_w + 1).max(1);
-    let text = Style::new().fg(pal.text);
-    files
-        .iter()
-        .map(|f| {
-            let mut spans = vec![
-                Span::styled(fit_start(&file_label(f), path_w), text),
-                Span::styled(" | ", Style::new().fg(pal.muted)),
-            ];
-            match (f.added, f.removed) {
-                (Some(a), Some(r)) => {
-                    let (p, m) = bar(a.into(), r.into(), max, bar_w);
-                    spans.push(Span::styled(format!("{:>num_w$} ", changed(f)), text));
-                    spans.push(Span::styled("+".repeat(p), Style::new().fg(pal.green)));
-                    spans.push(Span::styled("-".repeat(m), Style::new().fg(pal.red)));
-                }
-                _ => spans.push(Span::styled(
-                    format!("{:>num_w$}", "Bin"),
-                    Style::new().fg(pal.muted),
-                )),
-            }
-            Line::from(spans)
-        })
-        .collect()
+fn changed(f: &FileStat) -> u64 {
+    u64::from(f.added.unwrap_or(0)) + u64::from(f.removed.unwrap_or(0))
 }
 
-/// The pane's lines. `cap` limits the message to that many rows (the
-/// last one `…`) when there are files to show below it.
-fn stat_lines(app: &App, s: &CommitStat, width: usize, cap: Option<usize>) -> Vec<Line<'static>> {
-    let pal = &app.theme().palette;
-    let mut lines = Vec::new();
-    let row = app.rows().get(app.cursor());
-    let working = row.is_some_and(|r| r.info.commit == WORKING_ID);
-    if working {
-        lines.push(Line::styled(
-            "Working copy (uncommitted)",
-            Style::new().fg(pal.yellow),
-        ));
-    } else if let Some(r) = row {
-        // One header line first, so a short pane reaches the files soon.
-        let c = &r.info.commit;
-        let mut head = vec![Span::styled(
-            c.get(..12).unwrap_or(c).to_string(),
-            Style::new().fg(pal.purple),
-        )];
-        if let Some(ch) = &r.info.change {
-            head.push(Span::styled(
-                format!("  change {}", ch.get(..12).unwrap_or(ch)),
-                Style::new().fg(pal.pink),
-            ));
+#[derive(Debug)]
+struct FileColumns {
+    max: u64,
+    num_w: usize,
+    path_w: usize,
+    bar_w: usize,
+}
+
+impl FileColumns {
+    fn new(files: &[FileStat], width: usize) -> Self {
+        let mut max = 0;
+        let mut num_w = 1;
+        let mut path_w = 0;
+        for f in files {
+            let n = changed(f);
+            max = max.max(n);
+            num_w = num_w.max(if f.added.is_some() {
+                n.checked_ilog10().unwrap_or(0) as usize + 1
+            } else {
+                3
+            });
+            path_w = path_w.max(file_label(f).width());
         }
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_secs() as i64);
-        head.extend([
-            Span::styled(format!("  {}", s.author), Style::new().fg(pal.blue)),
-            Span::styled(format!(" <{}>", s.email), Style::new().fg(pal.muted)),
-            Span::styled(
-                format!("  {}", date_label(now, s.time)),
-                Style::new().fg(pal.green),
-            ),
-        ]);
-        lines.push(Line::from(head));
-        let msg = Style::new().fg(pal.text);
-        let mut body: Vec<Line<'static>> = s
-            .message
-            .lines()
-            .enumerate()
-            .map(|(i, l)| {
-                let st = if i == 0 {
-                    msg.add_modifier(Modifier::BOLD)
-                } else {
-                    msg
-                };
-                Line::styled(l.to_string(), st)
-            })
-            .collect();
-        if let Some(cap) = cap.filter(|_| !s.files.is_empty())
-            && body.len() > cap.max(2)
-        {
-            body.truncate(cap.max(2) - 1);
-            body.push(Line::styled("…", Style::new().fg(pal.muted)));
+        // Leave the bar a third of the pane (or all it needs).
+        let reserve = usize::try_from(max).unwrap_or(usize::MAX).min(width / 3);
+        let path_w = path_w.min(width.saturating_sub(num_w + 4 + reserve)).max(1);
+        let bar_w = width.saturating_sub(path_w + 3 + num_w + 1).max(1);
+        Self {
+            max,
+            num_w,
+            path_w,
+            bar_w,
         }
-        lines.extend(body);
     }
-    lines.push(Line::raw(""));
-    if s.files.is_empty() {
-        lines.push(Line::styled(
-            "(no files changed)",
-            Style::new().fg(pal.muted),
+
+    fn line(&self, pal: &Palette, f: &FileStat) -> Line<'static> {
+        let Self {
+            max,
+            num_w,
+            path_w,
+            bar_w,
+        } = *self;
+        let text = Style::new().fg(pal.text);
+        let mut spans = vec![
+            Span::styled(fit_start(&file_label(f), path_w), text),
+            Span::styled(" | ", Style::new().fg(pal.muted)),
+        ];
+        match (f.added, f.removed) {
+            (Some(a), Some(r)) => {
+                let (p, m) = bar(a.into(), r.into(), max, bar_w);
+                spans.push(Span::styled(format!("{:>num_w$} ", changed(f)), text));
+                spans.push(Span::styled("+".repeat(p), Style::new().fg(pal.green)));
+                spans.push(Span::styled("-".repeat(m), Style::new().fg(pal.red)));
+            }
+            _ => spans.push(Span::styled(
+                format!("{:>num_w$}", "Bin"),
+                Style::new().fg(pal.muted),
+            )),
+        }
+        Line::from(spans)
+    }
+}
+
+const WRAP: Wrap = Wrap { trim: false };
+
+fn row_count(line: Line<'_>, width: u16) -> usize {
+    Paragraph::new(line).wrap(WRAP).line_count(width)
+}
+
+/// The end of each source line in wrapped row coordinates.
+#[derive(Debug)]
+struct RowEnds(Vec<usize>);
+
+impl RowEnds {
+    fn new(heights: impl Iterator<Item = usize>) -> Self {
+        Self(
+            heights
+                .scan(0, |end, height| {
+                    *end += height;
+                    Some(*end)
+                })
+                .collect(),
+        )
+    }
+
+    fn before(&self, index: usize) -> usize {
+        index.checked_sub(1).map_or(0, |i| self.0[i])
+    }
+
+    fn total(&self) -> usize {
+        self.before(self.0.len())
+    }
+}
+
+/// Width-dependent layout of the immutable stats. The header's relative
+/// date is recomputed at draw time.
+#[derive(Debug)]
+pub(crate) struct StatLayout {
+    columns: FileColumns,
+    files: RowEnds,
+    message: Vec<String>,
+    message_rows: RowEnds,
+    footer: String,
+    footer_rows: usize,
+}
+
+impl StatLayout {
+    pub(crate) fn new(stat: &CommitStat, width: u16) -> Self {
+        let columns = FileColumns::new(&stat.files, width as usize);
+        let fits = columns.path_w + 3 + columns.num_w + 1 + columns.bar_w <= width as usize;
+        let files = RowEnds::new(stat.files.iter().map(|f| {
+            // Printable ASCII paths fit by construction. Measure other paths
+            // and very narrow panes with the same wrapper used to draw them.
+            if fits
+                && f.old_path.is_none()
+                && f.path.bytes().all(|b| b.is_ascii_graphic() || b == b' ')
+            {
+                return 1;
+            }
+            row_count(columns.line(&crate::theme::MOCHA, f), width)
+        }));
+        let message: Vec<String> = stat.message.lines().map(str::to_owned).collect();
+        let message_rows = RowEnds::new(message.iter().map(|s| row_count(Line::raw(s), width)));
+        let footer = if stat.files.is_empty() {
+            "(no files changed)".to_owned()
+        } else {
+            summary(&stat.files)
+        };
+        let footer_rows = row_count(Line::raw(&footer), width);
+        Self {
+            columns,
+            files,
+            message,
+            message_rows,
+            footer,
+            footer_rows,
+        }
+    }
+}
+
+/// Collect just the source lines that intersect the visible wrapped rows.
+struct Viewport<'a> {
+    lines: Vec<Line<'a>>,
+    skip: usize,
+    remaining: usize,
+    offset: u16,
+}
+
+impl<'a> Viewport<'a> {
+    fn push(&mut self, rows: usize, line: impl FnOnce() -> Line<'a>) {
+        if self.remaining == 0 {
+            return;
+        }
+        if self.skip >= rows {
+            self.skip -= rows;
+            return;
+        }
+        if self.lines.is_empty() {
+            self.offset = self.skip as u16;
+        }
+        self.remaining = self.remaining.saturating_sub(rows - self.skip);
+        self.skip = 0;
+        self.lines.push(line());
+    }
+
+    fn push_indexed(&mut self, rows: &RowEnds, len: usize, line: impl Fn(usize) -> Line<'a>) {
+        let start = rows.0[..len].partition_point(|end| *end <= self.skip);
+        self.skip -= rows.before(start);
+        for i in start..len {
+            if self.remaining == 0 {
+                break;
+            }
+            self.push(rows.0[i] - rows.before(i), || line(i));
+        }
+    }
+}
+
+fn stat_header<'a>(row: &'a Row, pal: &Palette, stat: &CommitStat) -> Line<'a> {
+    if row.info.commit == WORKING_ID {
+        return Line::styled("Working copy (uncommitted)", Style::new().fg(pal.yellow));
+    }
+    // One header line first, so a short pane reaches the files soon.
+    let c = &row.info.commit;
+    let mut head = vec![Span::styled(
+        c.get(..12).unwrap_or(c),
+        Style::new().fg(pal.purple),
+    )];
+    if let Some(ch) = &row.info.change {
+        head.push(Span::styled(
+            format!("  change {}", ch.get(..12).unwrap_or(ch)),
+            Style::new().fg(pal.pink),
         ));
-        return lines;
     }
-    lines.extend(file_lines(pal, &s.files, width));
-    lines.push(Line::styled(summary(&s.files), Style::new().fg(pal.muted)));
-    lines
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64);
+    head.extend([
+        Span::styled(format!("  {}", stat.author), Style::new().fg(pal.blue)),
+        Span::styled(format!(" <{}>", stat.email), Style::new().fg(pal.muted)),
+        Span::styled(
+            format!("  {}", date_label(now, stat.time)),
+            Style::new().fg(pal.green),
+        ),
+    ]);
+    Line::from(head)
 }
 
 /// Draw the pane, scrolled by [`App::stat_scroll`]. When it all fits it
@@ -251,7 +342,7 @@ pub(super) fn draw(frame: &mut Frame, app: &App, area: Rect, side_by_side: bool)
         width: inner.width.saturating_sub(1),
         ..inner
     };
-    let wrap = |lines| Paragraph::new(lines).wrap(Wrap { trim: false });
+    let wrap = |lines| Paragraph::new(lines).wrap(WRAP);
     let full = match app.stat_pane() {
         None => return,
         Some(StatPane::Loading) => {
@@ -259,22 +350,64 @@ pub(super) fn draw(frame: &mut Frame, app: &App, area: Rect, side_by_side: bool)
         }
         Some(StatPane::Error(e)) => vec![Line::styled(e, Style::new().fg(pal.red))],
         Some(StatPane::Ready(s)) => {
-            let w = inner.width as usize;
+            let w = inner.width;
+            if w == 0 {
+                app.set_stat_max_scroll(0);
+                return;
+            }
             let h = inner.height as usize;
-            let all = wrap(stat_lines(app, &s, w, None));
-            let max_scroll = all.line_count(inner.width).saturating_sub(h);
+            let layout = app.stat_layout(&s, w);
+            let row = &app.rows()[app.cursor()];
+            let header = stat_header(row, pal, &s);
+            let header_rows = row_count(header.clone(), w);
+            let message_len = if row.info.commit == WORKING_ID {
+                0
+            } else {
+                layout.message.len()
+            };
+            let total = header_rows
+                + layout.message_rows.before(message_len)
+                + 1 // blank line
+                + layout.files.total()
+                + layout.footer_rows;
+            let max_scroll = total.saturating_sub(h);
             app.set_stat_max_scroll(max_scroll);
             let scroll = app.stat_scroll();
-            let p = if max_scroll == 0 {
-                all
-            } else if scroll == 0 {
-                wrap(stat_lines(app, &s, w, Some(h / 2)))
-            } else {
-                all.scroll((scroll.min(u16::MAX as usize) as u16, 0))
+            let mut viewport = Viewport {
+                lines: Vec::new(),
+                // Keep the scroll range and the original Paragraph's u16 offset.
+                skip: if max_scroll == 0 {
+                    0
+                } else {
+                    scroll.min(u16::MAX as usize)
+                },
+                remaining: h,
+                offset: 0,
             };
-            frame.render_widget(p, inner);
-            let total = max_scroll + h;
-            super::scrollbar::draw(frame, app, "stat", inner, total, scroll);
+            viewport.push(header_rows, || header);
+            let cap = (h / 2).max(2);
+            let capped = max_scroll > 0 && scroll == 0 && !s.files.is_empty() && message_len > cap;
+            let visible_message_len = if capped { cap - 1 } else { message_len };
+            viewport.push_indexed(&layout.message_rows, visible_message_len, |i| {
+                let mut style = Style::new().fg(pal.text);
+                if i == 0 {
+                    style = style.add_modifier(Modifier::BOLD);
+                }
+                Line::styled(layout.message[i].as_str(), style)
+            });
+            if capped {
+                viewport.push(1, || Line::styled("…", Style::new().fg(pal.muted)));
+            }
+            viewport.push(1, || Line::raw(""));
+            viewport.push_indexed(&layout.files, s.files.len(), |i| {
+                layout.columns.line(pal, &s.files[i])
+            });
+            viewport.push(layout.footer_rows, || {
+                Line::styled(layout.footer.as_str(), Style::new().fg(pal.muted))
+            });
+
+            frame.render_widget(wrap(viewport.lines).scroll((viewport.offset, 0)), inner);
+            super::scrollbar::draw(frame, app, "stat", inner, total.max(h), scroll);
             return;
         }
     };
@@ -285,6 +418,73 @@ pub(super) fn draw(frame: &mut Frame, app: &App, area: Rect, side_by_side: bool)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn file_lines(pal: &Palette, files: &[FileStat], width: usize) -> Vec<Line<'static>> {
+        let columns = FileColumns::new(files, width);
+        files.iter().map(|f| columns.line(pal, f)).collect()
+    }
+
+    #[test]
+    fn stat_file_viewport_matches_wrapped_paragraph() {
+        use ratatui::buffer::Buffer;
+        use ratatui::widgets::Widget;
+
+        let stat = CommitStat {
+            author: String::new(),
+            email: String::new(),
+            message: String::new(),
+            time: 0,
+            files: vec![
+                FileStat {
+                    path: "src/deeply/nested/a long filename.rs".into(),
+                    old_path: None,
+                    added: Some(99),
+                    removed: Some(91),
+                },
+                FileStat {
+                    path: "new/目録/👩‍💻/file.rs".into(),
+                    old_path: Some("old/dir/file.rs".into()),
+                    added: Some(u32::MAX),
+                    removed: Some(1),
+                },
+                FileStat {
+                    path: "image.png".into(),
+                    old_path: None,
+                    added: None,
+                    removed: None,
+                },
+            ],
+        };
+        let pal = &crate::theme::MOCHA;
+        for width in [1, 6, 16, 59, 128] {
+            let layout = StatLayout::new(&stat, width);
+            let full = Paragraph::new(file_lines(pal, &stat.files, width as usize)).wrap(WRAP);
+            let total = full.line_count(width);
+            assert_eq!(layout.files.total(), total, "width {width}");
+            for skip in 0..=total {
+                let area = Rect::new(0, 0, width, 2);
+                let mut expected = Buffer::empty(area);
+                full.clone()
+                    .scroll((skip as u16, 0))
+                    .render(area, &mut expected);
+                let mut viewport = Viewport {
+                    lines: Vec::new(),
+                    skip,
+                    remaining: area.height as usize,
+                    offset: 0,
+                };
+                viewport.push_indexed(&layout.files, stat.files.len(), |i| {
+                    layout.columns.line(pal, &stat.files[i])
+                });
+                let mut actual = Buffer::empty(area);
+                Paragraph::new(viewport.lines)
+                    .wrap(WRAP)
+                    .scroll((viewport.offset, 0))
+                    .render(area, &mut actual);
+                assert_eq!(actual, expected, "width {width}, scroll {skip}");
+            }
+        }
+    }
 
     #[test]
     fn bars_scale_to_the_widest_count() {

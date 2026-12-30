@@ -29,6 +29,7 @@ use ratatui::layout::{Constraint, Layout, Rect};
 use crate::ui::stat::StatLayout;
 use crate::vcs::{CommitStat, Context, Vcs, WorkingCopy, file_stats};
 
+use super::cached::Tracked;
 use super::{App, AppEvent, Screen, WORKING_ID};
 
 /// How long the cursor rests on a commit before its stat loads.
@@ -213,6 +214,11 @@ impl App {
     /// its fold columns, plus one column of padding, as the file list's
     /// auto width does.
     pub fn log_fit(&self) -> u16 {
+        let stamp = Tracked::stamp(&self.all_rows);
+        self.log_fit.get(stamp, || self.measure_log_fit())
+    }
+
+    fn measure_log_fit(&self) -> u16 {
         use unicode_width::UnicodeWidthStr;
         let need: Vec<u16> = self
             .all_rows

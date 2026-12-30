@@ -233,7 +233,7 @@ impl App {
             if !inner.contains(p) {
                 return Hit::FilesPane;
             }
-            let rows = self.file_list().map_or(0, |l| l.visible.rows.len());
+            let rows = self.list_view().map_or(0, |l| l.visible.rows.len());
             let r = self.files_skip(inner.height as usize) + (p.y - inner.y) as usize;
             return if r < rows {
                 Hit::Files {
@@ -443,7 +443,7 @@ impl App {
         self.select_row(row);
         self.files_pin(top, h);
         let on_arrow = self
-            .file_list()
+            .list_view()
             .and_then(|l| l.entry(row).filter(|e| e.is_dir()).cloned())
             .is_some_and(|e| {
                 let a = lead_col(&e, inner.width as usize);

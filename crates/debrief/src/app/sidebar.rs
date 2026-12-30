@@ -425,28 +425,33 @@ impl App {
     /// The selected row of the file list (its visible rows, top to
     /// bottom).
     pub fn sidebar_selected(&self) -> usize {
-        self.file_list().map_or(0, |l| l.selected)
+        self.list_view().map_or(0, |l| l.selected)
     }
 
-    /// Columns each visible row needs: gutter, status letter or folder
-    /// arrow, indent, name and counts.
-    fn sidebar_needs(&self) -> Vec<u16> {
-        let Some(l) = self.file_list() else {
-            return Vec::new();
-        };
-        l.visible
-            .rows
-            .iter()
-            .map(|&i| {
-                let e = &l.entries[i];
-                let n = GUTTER_COLS
-                    + 2 * e.depth
-                    + STATUS_COLS
-                    + e.name.width()
-                    + counts_label(e.add, e.del).width();
-                n.min(u16::MAX as usize) as u16
-            })
-            .collect()
+    /// The auto fit of the file list's visible rows, each needing its
+    /// gutter, status letter or folder arrow, indent, name and counts;
+    /// `None` without rows.
+    fn sidebar_fit(&self) -> Option<u16> {
+        let v = self.commit.as_ref()?;
+        v.diff.as_ref()?;
+        let listing = v.listing();
+        *listing.fit.get_or_init(|| {
+            let need: Vec<u16> = listing
+                .visible
+                .rows
+                .iter()
+                .map(|&i| {
+                    let e = &v.entries[i];
+                    let n = GUTTER_COLS
+                        + 2 * e.depth
+                        + STATUS_COLS
+                        + e.name.width()
+                        + counts_label(e.add, e.del).width();
+                    n.min(u16::MAX as usize) as u16
+                })
+                .collect();
+            (!need.is_empty()).then(|| fit_width(&need))
+        })
     }
 
     /// The list's width on a terminal `cols` wide, not counting its
@@ -455,11 +460,12 @@ impl App {
         let v = &self.config.view;
         let w = match v.sidebar_width {
             SidebarWidth::Auto => {
-                let need = self.sidebar_needs();
-                let fit = match self.sidebar.last_fit {
-                    Some(fit) if need.is_empty() && self.commit_list_fits() => fit,
-                    _ => fit_width(&need),
-                };
+                let fit = self.sidebar_fit().unwrap_or_else(|| {
+                    self.sidebar
+                        .last_fit
+                        .filter(|_| self.commit_list_fits())
+                        .unwrap_or_else(|| fit_width(&[]))
+                });
                 cap_width(fit, cols, v.sidebar_min_width, v.sidebar_max_width)
             }
             SidebarWidth::Fixed(n) => n,
@@ -471,9 +477,12 @@ impl App {
     /// that follow it under the commit list (capped again for the
     /// terminal they show in).
     pub(super) fn sidebar_remember_width(&mut self) {
-        let need = self.sidebar_needs();
-        if !need.is_empty() {
-            self.sidebar.last_fit = Some(fit_width(&need));
+        // A fixed width never reads it. A hidden list is remembered all the
+        // same: `<leader>e` may show it while the next commit loads.
+        if self.config.view.sidebar_width == SidebarWidth::Auto
+            && let Some(fit) = self.sidebar_fit()
+        {
+            self.sidebar.last_fit = Some(fit);
         }
     }
 

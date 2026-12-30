@@ -371,6 +371,62 @@ fn the_auto_width_fits_names_not_paths() {
 }
 
 #[test]
+fn the_auto_width_follows_collapsed_dirs_and_tree_or_flat() {
+    let f = fixture();
+    let mut app = f.open("[view]\nsidebar_min_width = 1\n");
+    let width = |a: &App| {
+        a.commit_layout(Rect::new(0, 0, 120, ROWS - 1))
+            .sidebar
+            .unwrap()
+            .width
+    };
+    let tree = width(&app);
+    to_list(&mut app);
+    keys(&mut app, "-");
+    let closed = width(&app);
+    keys(&mut app, "=");
+    assert_eq!(width(&app), tree);
+    keys(&mut app, "`");
+    let flat = width(&app);
+    keys(&mut app, "`");
+    assert_eq!(width(&app), tree);
+    // Closed: `▎▾ pkg/gui/helpers +1 −0` is still the widest row, but the
+    // rows are few, so no narrower than it.
+    assert!(closed <= tree && flat != tree, "{tree} {closed} {flat}");
+}
+
+#[test]
+fn the_auto_width_shrinks_when_a_collapse_hides_the_widest_row() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    let change = vec![
+        w("src/a_file_with_a_long_name.rs", "a\n"),
+        w("src/b.rs", "b\n"),
+        w("top.rs", "t\n"),
+    ];
+    git_repo(&root, &[("base", vec![w("z", "z\n")]), ("change", change)]);
+    let f = Fixture {
+        root: root.canonicalize().unwrap(),
+        cache: tmp.path().join("cache"),
+        _tmp: tmp,
+    };
+    let mut app = f.open("[view]\nsidebar_min_width = 1\n");
+    let width = |a: &App| {
+        a.commit_layout(Rect::new(0, 0, 120, ROWS - 1))
+            .sidebar
+            .unwrap()
+            .width
+    };
+    let tree = width(&app);
+    to_list(&mut app);
+    keys(&mut app, "-");
+    let closed = width(&app);
+    assert!(closed < tree, "{tree} {closed}");
+    keys(&mut app, "=");
+    assert_eq!(width(&app), tree);
+}
+
+#[test]
 fn long_names_are_clipped_in_the_middle() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("repo");

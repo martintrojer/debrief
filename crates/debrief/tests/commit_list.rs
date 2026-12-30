@@ -916,6 +916,27 @@ fn a_remembered_width_keeps_the_cap_of_the_current_terminal() {
     assert_eq!(app.commit_layout(narrow).sidebar.unwrap().width, 36, "35%");
 }
 
+#[test]
+fn a_hidden_list_remembers_its_width_for_the_next_load() {
+    let f = fixture();
+    let long = "src/a/really/quite/long/directory/name/for/the/list/x.rs";
+    std::fs::create_dir_all(f.root.join(long).parent().unwrap()).unwrap();
+    std::fs::write(f.root.join(long), "x\n").unwrap();
+    commit(&f.root, "long");
+    let toml = format!("{ON}files = \"flat\"\nsidebar = \"never\"\n");
+    let (mut app, _) = f.app_sized(&toml, 160, ROWS);
+    open_row(&mut app, 0);
+    assert!(!app.sidebar_visible());
+    draw(&mut app, 160, ROWS);
+    let (tx, _rx) = mpsc::channel();
+    app.set_sender(tx);
+    keys(&mut app, "]]");
+    assert!(app.commit_loading());
+    keys(&mut app, " e");
+    let wide = Rect::new(0, 0, 160, ROWS - 1);
+    assert_eq!(app.commit_layout(wide).sidebar.unwrap().width, 49);
+}
+
 // --- search and filter from the list ------------------------------------
 
 /// The list's cursor on the row whose summary is `s`.

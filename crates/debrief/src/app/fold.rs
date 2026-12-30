@@ -25,6 +25,7 @@ use std::collections::{HashMap, HashSet};
 use crate::seen::Status;
 use crate::vcs::{CommitInfo, OpenOptions};
 
+use super::cached::{CachedMap, Tracked};
 use super::log::{FOLD_MORE_PREFIX, RowKey, is_fold_more, is_zero_id};
 use super::{App, AppEvent, Fold, Group, MORE_ROW, Row, Screen};
 
@@ -84,6 +85,9 @@ struct GroupPage {
     more: bool,
 }
 
+/// A merge's loaded groups: (parent, commits newest first).
+type Groups = Vec<(String, Vec<CommitInfo>)>;
+
 /// The fold state, owned by [`App`].
 #[derive(Debug, Default)]
 pub(super) struct Folds {
@@ -95,8 +99,11 @@ pub(super) struct Folds {
     pub(super) spine: Vec<CommitInfo>,
     /// Open merges, by ID.
     open: HashSet<String>,
-    /// Loaded groups by merge: (parent, commits newest first).
-    loaded: HashMap<String, Vec<(String, Vec<CommitInfo>)>>,
+    /// Loaded groups by merge.
+    loaded: Tracked<HashMap<String, Groups>>,
+    /// Closed folds' [`App::bubble_status`] by merge, for the stamps of
+    /// `loaded` and the seen state.
+    marks: CachedMap<(u64, u64), Status>,
     pages: HashMap<(String, String), GroupPage>,
     /// Merge sizes by ID (a size is the commit's, whatever the query).
     sizes: HashMap<String, usize>,
@@ -125,6 +132,15 @@ fn trim(mut commits: Vec<CommitInfo>) -> Vec<CommitInfo> {
 /// The `… more` row ID of `merge`'s group of `parent`.
 fn more_id(merge: &str, parent: &str) -> String {
     format!("{FOLD_MORE_PREFIX}{merge}:{parent}")
+}
+
+/// The more notable of two statuses: New, then Updated, then Seen.
+fn worse(a: Status, b: Status) -> Status {
+    match (a, b) {
+        (Status::New, _) | (_, Status::New) => Status::New,
+        (Status::Updated, _) | (_, Status::Updated) => Status::Updated,
+        _ => Status::Seen,
+    }
 }
 
 /// `(merge, parent)` of a `… more` row ID.
@@ -400,18 +416,34 @@ impl App {
         let Some(row) = self.rows.get(i) else {
             return Status::Seen;
         };
-        if row.fold.is_none_or(|f| f.open) {
+        let merge = &row.info.commit;
+        if row.fold.is_none_or(|f| f.open) || !self.folds.loaded.contains_key(merge) {
             return row.status;
         }
-        let Some(bubble) = self.bubble(i) else {
-            return row.status;
-        };
-        let mut out = row.status;
-        for c in &bubble {
-            match self.seen.status(c) {
-                Status::New => return Status::New,
-                Status::Updated if out == Status::Seen => out = Status::Updated,
-                _ => {}
+        // Every frame asks; a large bubble is walked once per change.
+        let stamps = (
+            Tracked::stamp(&self.folds.loaded),
+            Tracked::stamp(&self.seen),
+        );
+        let bubble = self.folds.marks.get(stamps, merge, || {
+            self.bubble_status(merge, &mut HashSet::new())
+        });
+        worse(row.status, bubble)
+    }
+
+    /// The most notable status among `merge`'s loaded fold commits (nested
+    /// where loaded).
+    fn bubble_status<'a>(&'a self, merge: &str, visited: &mut HashSet<&'a str>) -> Status {
+        let mut out = Status::Seen;
+        for (_, g) in self.folds.loaded.get(merge).into_iter().flatten() {
+            for c in g {
+                if visited.insert(&c.commit) {
+                    out = worse(out, self.seen.status(c));
+                    out = worse(out, self.bubble_status(&c.commit, visited));
+                    if out == Status::New {
+                        return out;
+                    }
+                }
             }
         }
         out

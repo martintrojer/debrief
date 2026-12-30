@@ -124,31 +124,55 @@ pub(super) fn draw(frame: &mut Frame, app: &App, area: Rect) {
         gutter_w: gutter_width(num_w),
         side: None,
     };
+    let text_w = (area.width as usize)
+        .saturating_sub(pane.gutter_w + usize::from(!pane.comments.is_empty()));
     // Wrapping, the view may start inside its first row.
     let (top, mut skip) = app.commit_top();
     let wrap = app.commit_wraps();
     let mut y = 0;
-    'rows: for (i, r) in rows.iter().enumerate().skip(top) {
+    for (i, r) in rows.iter().enumerate().skip(top) {
         if y >= area.height {
             break;
         }
-        let starts = if wrap {
-            app.commit_segments(i)
-        } else {
-            vec![pane.hscroll]
-        };
-        let cells = display::cells(&r.text);
-        for (k, &from) in starts.iter().enumerate().skip(std::mem::take(&mut skip)) {
-            if y >= area.height {
-                break 'rows;
-            }
+        if !wrap {
+            let rect = Rect::new(area.x, area.y + y, area.width, 1);
+            draw_row(
+                frame,
+                app,
+                &pane,
+                (i, r, None),
+                rect,
+                Seg::whole(pane.hscroll),
+            );
+            y += 1;
+            continue;
+        }
+        let starts = app.commit_segments(i);
+        let row_skip = std::mem::take(&mut skip);
+        let rem = (area.height - y) as usize;
+        let count = starts.len().saturating_sub(row_skip).min(rem);
+        if count == 0 {
+            continue;
+        }
+        // When a wrapped row spans multiple screen lines, slice one bounded
+        // cell window covering all visible lines of the row.
+        let window = (count > 1).then(|| {
+            let first_from = starts[row_skip];
+            let last_k = row_skip + count - 1;
+            let last_to = starts
+                .get(last_k + 1)
+                .copied()
+                .unwrap_or_else(|| starts[last_k].saturating_add(text_w));
+            display::cells_in(&r.text, first_from, last_to)
+        });
+        for k in row_skip..row_skip + count {
             let rect = Rect::new(area.x, area.y + y, area.width, 1);
             let seg = Seg {
-                from,
+                from: starts[k],
                 to: starts.get(k + 1).copied(),
                 first: k == 0,
             };
-            draw_row(frame, app, &pane, (i, r, &cells), rect, seg);
+            draw_row(frame, app, &pane, (i, r, window.as_deref()), rect, seg);
             y += 1;
         }
     }
@@ -218,13 +242,14 @@ impl Seg {
     }
 }
 
-/// Draw screen line `seg` of row `i` of `p` (`r`, laid out as `cells`) in
-/// the one-row `rect`.
+/// Draw screen line `seg` of row `i` of `p` (`r`; optional pre-sliced
+/// `cells` covering `seg`, else streamed from `r.text` up to the viewport
+/// edge) in the one-row `rect`.
 pub(super) fn draw_row(
     frame: &mut Frame,
     app: &App,
     p: &Pane,
-    (i, r, cells): (usize, &DiffRow, &[DisplayCell]),
+    (i, r, cells): (usize, &DiffRow, Option<&[DisplayCell]>),
     rect: Rect,
     seg: Seg,
 ) {
@@ -281,19 +306,19 @@ pub(super) fn draw_row(
         return;
     }
     let syntax = app.side_spans(r, p.side);
-    let mut shown = visible(cells, seg.from, shown_w).peekable();
-    let mut hits = shown.peek().map_or(&[][..], |(first, _, _)| {
-        let hits = if p.side.is_some() && spans_both(r.kind) {
-            app.shared_search_byte_hits()
-        } else {
-            p.hits
-        };
-        let from = hits.partition_point(|(row, bytes)| (*row, bytes.end) <= (i, first.byte));
-        let hits = &hits[from..];
-        &hits[..hits.partition_point(|(row, _)| *row == i)]
-    });
+    let row_hits = if p.side.is_some() && spans_both(r.kind) {
+        app.shared_search_byte_hits()
+    } else {
+        p.hits
+    };
+    let mut hits: Option<&[(usize, std::ops::Range<usize>)]> = None;
     let mut col = seg.from;
-    for (c, start, end) in shown {
+    let mut push_cell = |c: DisplayCell<'_>, start: usize, end: usize| {
+        let hits = hits.get_or_insert_with(|| {
+            let from = row_hits.partition_point(|(row, bytes)| (*row, bytes.end) <= (i, c.byte));
+            let slice = &row_hits[from..];
+            &slice[..slice.partition_point(|(row, _)| *row == i)]
+        });
         if start > col {
             spans.push(Span::styled(" ".repeat(start - col), base));
         }
@@ -303,11 +328,11 @@ pub(super) fn draw_row(
         }
         // col_of counts cells starting before the byte. Comparing the
         // cell's start also handles matches inside a grapheme or cut tabs.
-        while let [(_, bytes), rest @ ..] = hits {
+        while let [(_, bytes), rest @ ..] = *hits {
             if bytes.end > c.byte {
                 break;
             }
-            hits = rest;
+            *hits = rest;
         }
         if hits
             .first()
@@ -332,6 +357,18 @@ pub(super) fn draw_row(
             spans.push(Span::styled(pad, pad_style));
         }
         col = end;
+    };
+    match cells {
+        Some(cells) => {
+            for (c, start, end) in visible(cells, seg.from, shown_w) {
+                push_cell(*c, start, end);
+            }
+        }
+        None => {
+            for (c, start, end) in display::visible_cells(&r.text, seg.from, shown_w) {
+                push_cell(c, start, end);
+            }
+        }
     }
     if r.kind == RowKind::FileHeader && seg.to.is_none() {
         // The header's rule runs to the right edge.
@@ -342,7 +379,7 @@ pub(super) fn draw_row(
     }
     // A row with no cells (empty, or only a hidden trailing CR) still
     // shows the cursor.
-    if caret.is_some() && cells.is_empty() {
+    if caret.is_some() && !display::has_cells(&r.text) {
         spans.push(Span::styled(" ", base.add_modifier(Modifier::REVERSED)));
     }
     frame.render_widget(Paragraph::new(Line::from(spans).style(base)), rect);
@@ -366,5 +403,106 @@ mod tests {
         assert_eq!(cols("\tx", 2, 1), [2], "a cut tab shows its remainder");
         assert_eq!(cols("\tx", 2, 4), [2, 4]);
         assert_eq!(cols("ab\tc", 0, 4), [0, 1, 2], "cut on the right too");
+    }
+
+    #[test]
+    fn draw_row_streaming_is_pixel_identical_to_full_cells() {
+        use super::{Pane, Seg, draw_row};
+        use crate::app::display;
+        use crate::app::test_support::fake_app;
+        use crate::app::{Cursor, DiffRow, RowKind};
+        use crate::vcs::LineKind;
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+        use ratatui::layout::Rect;
+
+        let (_tmp, app) = fake_app();
+        let minified = "function a(b,c){return b+c;}".repeat(3600); // >100KB
+        let texts: Vec<(&str, RowKind)> = vec![
+            ("", RowKind::Line(LineKind::Added)),
+            ("\r", RowKind::Line(LineKind::Added)),
+            ("\u{200b}", RowKind::Line(LineKind::Added)),
+            ("── a.rs ──", RowKind::FileHeader),
+            ("    let x = 1; // ascii", RowKind::Line(LineKind::Context)),
+            ("\t\tab\tcd", RowKind::Line(LineKind::Added)),
+            ("ab日cd日本語ef", RowKind::Line(LineKind::Removed)),
+            (
+                "e\u{0301}a\u{0301}1\u{fe0f}\u{20e3}👨‍👩‍👧‍👦🇺🇸",
+                RowKind::Line(LineKind::Added),
+            ),
+            ("a\tb\rc\x1b[0m\x7f\r", RowKind::Line(LineKind::Added)),
+            (minified.as_str(), RowKind::Line(LineKind::Added)),
+        ];
+        for (text, kind) in texts {
+            let row = DiffRow {
+                kind,
+                file: Some(0),
+                hunk: Some(0),
+                line: Some(0),
+                text: text.to_string(),
+            };
+            let full = display::cells(&row.text);
+            for (width, from, to, caret_col) in [
+                (20u16, 0usize, None, Some(0usize)),
+                (20, 3, None, Some(5)),
+                (20, 1, Some(10), Some(1)),
+                (6, 0, None, Some(0)), // text_w == 0 edge case
+                (40, 0, None, None),
+            ] {
+                let make_pane = || Pane {
+                    rows: &[],
+                    hscroll: from,
+                    hits: &[(0, 1..5)],
+                    cursor: Some(0),
+                    caret: caret_col.map(|col| Cursor { row: 0, col }),
+                    sel: None,
+                    comments: &[],
+                    gutter: Box::new(|_| ("   1 ".to_string(), None)),
+                    gutter_w: 6,
+                    side: None,
+                };
+                let seg = Seg {
+                    from,
+                    to,
+                    first: true,
+                };
+                let rect = Rect::new(0, 0, width, 1);
+
+                let mut t_full = Terminal::new(TestBackend::new(width, 1)).unwrap();
+                let p_full = make_pane();
+                t_full
+                    .draw(|f| draw_row(f, &app, &p_full, (0, &row, Some(&full)), rect, seg))
+                    .unwrap();
+
+                let mut t_stream = Terminal::new(TestBackend::new(width, 1)).unwrap();
+                let p_stream = make_pane();
+                t_stream
+                    .draw(|f| draw_row(f, &app, &p_stream, (0, &row, None), rect, seg))
+                    .unwrap();
+
+                assert_eq!(
+                    t_stream.backend().buffer(),
+                    t_full.backend().buffer(),
+                    "buffer mismatch for text len={} kind={kind:?} w={width} from={from} to={to:?}",
+                    text.len()
+                );
+
+                // Also verify cells_in window path matches full cells.
+                let text_w = (width as usize).saturating_sub(6);
+                let shown_w = to.map_or(text_w, |t| (t - from).min(text_w));
+                let win = display::cells_in(&row.text, from, from.saturating_add(shown_w));
+                let mut t_win = Terminal::new(TestBackend::new(width, 1)).unwrap();
+                let p_win = make_pane();
+                t_win
+                    .draw(|f| draw_row(f, &app, &p_win, (0, &row, Some(&win)), rect, seg))
+                    .unwrap();
+                assert_eq!(
+                    t_win.backend().buffer(),
+                    t_full.backend().buffer(),
+                    "window buffer mismatch for text len={} kind={kind:?} w={width} from={from} to={to:?}",
+                    text.len()
+                );
+            }
+        }
     }
 }

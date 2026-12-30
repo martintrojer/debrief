@@ -16,11 +16,13 @@
 //! context line (old numbers), a right row an added or context line (new
 //! numbers).
 
+use std::cell::OnceCell;
+
 use debrief_review::Side;
 use ratatui::layout::Rect;
 
 use super::commit::{CommitView, Row, RowKind, flatten_in};
-use super::motion::{Cell, row_cells};
+use super::motion::Cell;
 use super::{App, Mode};
 use crate::vcs::{CommitDiff, DiffLine, LineKind};
 
@@ -50,7 +52,7 @@ pub(super) fn other(side: Side) -> Side {
 #[derive(Debug, Clone, Default)]
 pub(super) struct Split {
     pub(super) rows: Vec<Row>,
-    pub(super) cells: Vec<Vec<Cell>>,
+    pub(super) cells: OnceCell<Vec<OnceCell<Vec<Cell>>>>,
     /// Its first text column drawn.
     pub(super) hscroll: usize,
 }
@@ -215,7 +217,7 @@ impl CommitView {
             };
             self.rows = mine;
             self.split = Some(Split {
-                cells: theirs.iter().map(|r| row_cells(&r.text)).collect(),
+                cells: OnceCell::new(),
                 rows: theirs,
                 hscroll: 0,
             });
@@ -223,7 +225,7 @@ impl CommitView {
             self.rows = flatten_in(diff, &self.order);
             self.split = None;
         }
-        self.cells = self.rows.iter().map(|r| row_cells(&r.text)).collect();
+        self.cells = OnceCell::new();
         self.lines_w = None;
         self.relines();
     }

@@ -10,6 +10,7 @@
 //! is no longer open are dropped. git's working copy loads the same way,
 //! as an [`AppEvent::WorkingLoaded`].
 
+use std::cell::OnceCell;
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -257,7 +258,8 @@ pub struct CommitView {
     pub(super) spans: DiffSpans,
     /// Digits per gutter line-number column, from [`num_width`].
     pub(super) num_w: usize,
-    pub(super) cells: Vec<Vec<Cell>>,
+    /// Grapheme cells of `rows`, populated lazily per row on demand.
+    pub(super) cells: OnceCell<Vec<OnceCell<Vec<Cell>>>>,
     pub(super) cur: Cursor,
     pub(super) want_col: usize,
     /// First screen line drawn: a row unless rows wrap (`wrap.rs`).
@@ -344,7 +346,7 @@ impl CommitView {
             rows: Vec::new(),
             spans: Vec::new(),
             num_w: MIN_NUM_W,
-            cells: Vec::new(),
+            cells: OnceCell::new(),
             cur: Cursor::default(),
             want_col: 0,
             scroll: 0,

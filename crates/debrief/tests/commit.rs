@@ -701,6 +701,78 @@ fn colours_follow_the_diff_and_stale_ones_are_dropped() {
     assert!(app.commit_spans(&added(&app)).is_some());
 }
 
+/// Leaving a commit stops its highlighting; going back to one that was
+/// coloured in full brings all its colours in one event, per context.
+#[test]
+fn a_revisit_reuses_the_colours_and_leaving_stops_them() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    std::fs::create_dir(&root).unwrap();
+    git(&root, &["init", "-q"]);
+    std::fs::write(root.join("a.rs"), "fn a() {}\n").unwrap();
+    commit(&root, "small");
+    let body = "fn f(x: u32) -> String { format!(\"{x}\") } // note\n".repeat(400);
+    for i in 0..12 {
+        std::fs::write(root.join(format!("f{i:02}.rs")), &body).unwrap();
+    }
+    commit(&root, "large");
+    let root = root.canonicalize().unwrap();
+    let mut app = open(&root, &tmp.path().join("cache"));
+    let (tx, rx) = mpsc::channel();
+    app.set_sender(tx);
+    let all = |app: &App| {
+        let mut lines = app
+            .commit_rows()
+            .iter()
+            .filter(|r| matches!(r.kind, RowKind::Line(_)));
+        lines.all(|r| app.commit_spans(r).is_some())
+    };
+    // Feed events until the last colours of the load just started; how
+    // many batches it sent. An earlier load's may still come in between.
+    let colour = |app: &mut App| {
+        let (mut load, mut n) = (None, 0);
+        loop {
+            let ev = take(&rx, 1).pop().unwrap();
+            let mut done = false;
+            match &ev {
+                AppEvent::Loaded { request, .. } => load = Some(*request),
+                AppEvent::Highlighted { request, batch } if load == Some(*request) => {
+                    n += 1;
+                    done = batch.done;
+                }
+                _ => {}
+            }
+            app.event(ev);
+            if done {
+                return n;
+            }
+        }
+    };
+    keys(&mut app, "gg");
+    press(&mut app, KeyCode::Enter);
+    // The diff and its first colours, then away.
+    for ev in take(&rx, 2) {
+        app.event(ev);
+    }
+    assert!(!all(&app));
+    keys(&mut app, "]]");
+    colour(&mut app);
+    assert_eq!(app.commit_rows()[0].text, "small");
+    assert!(all(&app));
+    keys(&mut app, "[[");
+    // Three batches a file: after 32, 128 and 400 lines.
+    assert_eq!(colour(&mut app), 12 * 3, "not kept half done");
+    assert!(all(&app));
+    press(&mut app, KeyCode::Esc);
+    press(&mut app, KeyCode::Enter);
+    assert_eq!(colour(&mut app), 1, "kept");
+    assert!(all(&app));
+    keys(&mut app, "T");
+    assert_eq!(colour(&mut app), 12 * 3, "the full file has its own");
+    keys(&mut app, "T");
+    assert_eq!(colour(&mut app), 1);
+}
+
 /// `g?` lists a key and its description once, on the log and on the
 /// commit screen (where the diff and the file list share many keys).
 #[test]

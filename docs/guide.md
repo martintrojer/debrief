@@ -287,7 +287,8 @@ wraps again back in unified.
 
 **Highlighting** (catppuccin-mocha) colours each hunk on its own, the old
 and new side apart. Files over 10k diff lines and lines over 2k bytes stay
-plain. The diff shows at once and the colours follow.
+plain. The diff shows at once and the colours follow, from the file
+under the cursor on.
 
 **`<leader>o`** works on every row. An added or context line opens at its
 line, a removed line at the new-side line where it was, a hunk header at

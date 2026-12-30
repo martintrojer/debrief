@@ -5,9 +5,10 @@
 //! not `Send`, so the thread reopens the repository from its root (with
 //! the same options and jj operation pin) and
 //! sends the result back as a request-tagged [`AppEvent::Loaded`], then
-//! its syntax colours as an [`AppEvent::Highlighted`] with the same tag, so
-//! the diff shows at once and the colours follow. Results for a view that
-//! is no longer open are dropped. git's working copy loads the same way,
+//! its syntax colours as [`AppEvent::Highlighted`]s with the same tag, so
+//! the diff shows at once and the colours follow, a file at a time. Results
+//! for a view that is no longer open are dropped, and its highlighting
+//! stops. git's working copy loads the same way,
 //! as an [`AppEvent::WorkingLoaded`].
 
 use std::collections::BTreeSet;
@@ -23,7 +24,7 @@ use crate::vcs::{
 };
 
 use super::file_tree::Entry as FileEntry;
-use super::highlight::{self, DiffSpans, Spans};
+use super::highlight::{self, Batch, DiffSpans, Spans};
 use super::motion::{Cell, Cursor};
 use super::search::Search;
 use super::{App, AppEvent, Mode, Screen};
@@ -252,9 +253,11 @@ pub struct CommitView {
     pub(super) loading: bool,
     pub(super) diff: Option<CommitDiff>,
     pub(super) rows: Vec<Row>,
-    /// Syntax colours of `diff`, `[file][hunk][line]`; empty until they
-    /// arrive (or with highlighting off).
+    /// Syntax colours of `diff`, `[file][hunk][line]`; a file's are empty
+    /// until they arrive (or with highlighting off).
     pub(super) spans: DiffSpans,
+    /// The highlighting of the last load, until it is done.
+    pub(super) colouring: Option<Colouring>,
     /// Digits per gutter line-number column, from [`num_width`].
     pub(super) num_w: usize,
     pub(super) cells: Vec<Vec<Cell>>,
@@ -343,6 +346,7 @@ impl CommitView {
             diff: None,
             rows: Vec::new(),
             spans: Vec::new(),
+            colouring: None,
             num_w: MIN_NUM_W,
             cells: Vec::new(),
             cur: Cursor::default(),
@@ -378,7 +382,7 @@ impl CommitView {
     pub(super) fn set_diff(&mut self, diff: CommitDiff) {
         self.build_entries(&diff);
         self.build_rows(&diff);
-        self.spans = Vec::new();
+        self.spans = vec![Default::default(); diff.files.len()];
         self.num_w = num_width(&diff);
         self.diff = Some(diff);
         self.loading = false;
@@ -488,6 +492,48 @@ impl CommitView {
     }
 }
 
+/// A view's hold on its highlighting: dropped (the view closed, or loads
+/// again), the highlighting stops.
+pub(super) struct Colouring {
+    job: Arc<highlight::Job>,
+    /// Where to keep the colours once they are all in.
+    key: Option<highlight::CacheKey>,
+}
+
+impl Drop for Colouring {
+    fn drop(&mut self) {
+        self.job.cancel();
+    }
+}
+
+/// What a loader needs to colour the diff it reads.
+struct Colour {
+    theme: Arc<SyntaxTheme>,
+    job: Arc<highlight::Job>,
+    /// The file list is a tree: the order the files show in.
+    tree: bool,
+    /// The colours from an earlier visit.
+    cached: Option<DiffSpans>,
+}
+
+impl Colour {
+    fn run(self, diff: &CommitDiff, mut emit: impl FnMut(Batch) + Send) {
+        if let Some(spans) = self.cached.filter(|s| highlight::fits(diff, s)) {
+            let files = spans.into_iter().enumerate().collect();
+            return emit(Batch { files, done: true });
+        }
+        let order = super::file_tree::diff_order(diff, self.tree);
+        highlight::highlight_diff(diff, &order, &self.theme, &self.job, emit);
+    }
+
+    /// [`Colour::run`], each batch sent as an [`AppEvent::Highlighted`].
+    fn send(self, diff: &CommitDiff, request: u64, tx: &std::sync::mpsc::Sender<AppEvent>) {
+        self.run(diff, |batch| {
+            let _ = tx.send(AppEvent::Highlighted { request, batch });
+        });
+    }
+}
+
 /// Load a commit on a worker thread; the result comes back on `tx`,
 /// followed by its colours when `colour` is set and any line has some.
 /// `pin`: the jj operation the app reads at, so the worker sees the same
@@ -497,7 +543,7 @@ fn spawn_show(
     commit: String,
     context: Context,
     request: u64,
-    colour: Option<Arc<SyntaxTheme>>,
+    colour: Option<Colour>,
     tx: std::sync::mpsc::Sender<AppEvent>,
 ) {
     std::thread::spawn(move || {
@@ -508,11 +554,8 @@ fn spawn_show(
         if tx.send(AppEvent::Loaded { request, result }).is_err() {
             return;
         }
-        let spans = colour
-            .as_deref()
-            .and_then(|t| diff.as_ref().and_then(|d| highlight::highlight_diff(d, t)));
-        if let Some(spans) = spans {
-            let _ = tx.send(AppEvent::Highlighted { request, spans });
+        if let (Some(colour), Some(diff)) = (colour, diff) {
+            colour.send(&diff, request, &tx);
         }
     });
 }
@@ -524,7 +567,7 @@ fn spawn_working(
     (root, opts): (PathBuf, OpenOptions),
     context: Context,
     request: u64,
-    colour: Option<Arc<SyntaxTheme>>,
+    colour: Option<Colour>,
     tx: std::sync::mpsc::Sender<AppEvent>,
 ) {
     std::thread::spawn(move || {
@@ -543,11 +586,8 @@ fn spawn_working(
         {
             return;
         }
-        let spans = colour
-            .as_deref()
-            .and_then(|t| diff.as_ref().and_then(|d| highlight::highlight_diff(d, t)));
-        if let Some(spans) = spans {
-            let _ = tx.send(AppEvent::Highlighted { request, spans });
+        if let (Some(colour), Some(diff)) = (colour, diff) {
+            colour.send(&diff, request, &tx);
         }
     });
 }
@@ -646,9 +686,10 @@ impl App {
 
     /// Load the open view's commit (on the worker when there is a sender).
     fn start_show(&mut self, request: u64) {
-        let Some(id) = self.commit.as_ref().map(|v| v.commit.clone()) else {
-            return;
-        };
+        let Some(v) = &self.commit else { return };
+        let id = v.commit.clone();
+        let key = (!v.working).then(|| (id.clone(), self.context));
+        let colour = self.colour(key);
         match self.sender.clone() {
             Some(tx) => {
                 let at = (
@@ -656,7 +697,6 @@ impl App {
                     self.vcs.open_options(),
                     self.vcs.pinned_op(),
                 );
-                let colour = self.config.render.highlight.then(|| self.syntax.clone());
                 spawn_show(at, id, self.context, request, colour, tx)
             }
             None => {
@@ -667,7 +707,7 @@ impl App {
                 let diff = result.as_ref().ok().cloned();
                 self.loaded(request, result);
                 if let Some(diff) = diff {
-                    self.highlight_later(request, diff);
+                    self.highlight_here(request, &diff, colour);
                 }
             }
         }
@@ -679,10 +719,10 @@ impl App {
         if let Some(v) = &mut self.commit {
             v.loading = true;
         }
+        let colour = self.colour(None);
         match self.sender.clone() {
             Some(tx) => {
                 let at = (self.vcs.root().to_path_buf(), self.vcs.open_options());
-                let colour = self.config.render.highlight.then(|| self.syntax.clone());
                 spawn_working(at, self.context, request, colour, tx)
             }
             None => {
@@ -697,7 +737,7 @@ impl App {
                     .map(working_diff);
                 self.working_loaded(request, result);
                 if let Some(diff) = diff {
-                    self.highlight_later(request, diff);
+                    self.highlight_here(request, &diff, colour);
                 }
             }
         }
@@ -722,6 +762,8 @@ impl App {
         if self.follow_request.take_if(|r| *r == request).is_some() && self.follow_held() {
             if let Some(v) = &mut self.commit {
                 v.loading = false;
+                // Its colours are not for the rows that stay.
+                v.colouring = None;
                 v.keep_row = None;
                 v.keep_anchor = None;
             }
@@ -762,37 +804,61 @@ impl App {
         }
     }
 
-    /// Colour a diff loaded on the UI thread: on a thread of its own when
-    /// there is a sender, else here.
-    fn highlight_later(&mut self, request: u64, diff: CommitDiff) {
+    /// Set up the highlighting of the open view's next load, stopping the
+    /// last one's; `None` with highlighting off. The colours are kept, and
+    /// looked up, under `key`.
+    fn colour(&mut self, key: Option<highlight::CacheKey>) -> Option<Colour> {
+        let v = self.commit.as_mut()?;
+        v.colouring = None;
         if !self.config.render.highlight {
-            return;
+            return None;
         }
-        match self.sender.clone() {
-            Some(tx) => {
-                let theme = self.syntax.clone();
-                std::thread::spawn(move || {
-                    if let Some(spans) = highlight::highlight_diff(&diff, &theme) {
-                        let _ = tx.send(AppEvent::Highlighted { request, spans });
-                    }
-                });
-            }
-            None => {
-                if let Some(spans) = highlight::highlight_diff(&diff, &self.syntax) {
-                    self.highlighted(request, spans);
-                }
-            }
+        let job = Arc::new(highlight::Job::default());
+        // A reload mostly shows the same files: start on the cursor's.
+        job.focus(v.file_at(v.cur.row));
+        let cached = key.as_ref().and_then(|k| self.colours.get(k));
+        v.colouring = Some(Colouring {
+            job: job.clone(),
+            key,
+        });
+        Some(Colour {
+            theme: self.syntax.clone(),
+            job,
+            tree: v.tree,
+            cached,
+        })
+    }
+
+    /// Colour a diff loaded without an event sender.
+    fn highlight_here(&mut self, request: u64, diff: &CommitDiff, colour: Option<Colour>) {
+        let mut batches = Vec::new();
+        if let Some(colour) = colour {
+            colour.run(diff, |b| batches.push(b));
+        }
+        for b in batches {
+            self.highlighted(request, b);
         }
     }
 
-    /// A diff's colours: kept if its view is still open on that load.
-    pub(super) fn highlighted(&mut self, request: u64, spans: DiffSpans) {
-        if let Some(v) = self
+    /// Some of a diff's colours: kept if its view is still open on that
+    /// load.
+    pub(super) fn highlighted(&mut self, request: u64, batch: Batch) {
+        let Some(v) = self
             .commit
             .as_mut()
-            .filter(|v| v.request == request && !v.loading && v.diff.is_some())
+            .filter(|v| v.request == request && !v.loading && v.colouring.is_some())
+        else {
+            return;
+        };
+        for (i, spans) in batch.files {
+            if let Some(file) = v.spans.get_mut(i) {
+                *file = spans;
+            }
+        }
+        if batch.done
+            && let Some(key) = v.colouring.take().and_then(|mut c| c.key.take())
         {
-            v.spans = spans;
+            self.colours.put(key, v.spans.clone());
         }
     }
 
@@ -1198,6 +1264,9 @@ impl App {
             v.wrap = wrap;
             v.relines();
             v.keep_visible();
+            if let Some(c) = &v.colouring {
+                c.job.focus(v.file_at(v.cur.row));
+            }
         }
         self.comment_fit();
     }

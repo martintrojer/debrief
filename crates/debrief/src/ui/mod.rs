@@ -12,7 +12,7 @@ mod popup;
 pub mod scrollbar;
 mod sidebar;
 mod split;
-mod stat;
+pub(crate) mod stat;
 mod status;
 
 use ratatui::Frame;

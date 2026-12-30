@@ -715,6 +715,179 @@ fn an_info_exclude_change_updates_the_live_row() {
 }
 
 #[test]
+fn ignore_file_inside_an_ignored_directory_does_not_rebuild_rules() {
+    let f = fixture();
+    let root_ignore = f.root.join(".gitignore");
+    let venv = f.root.join(".venv");
+    std::fs::write(&root_ignore, ".venv/\n").unwrap();
+    std::fs::create_dir(&venv).unwrap();
+    let nested_ignore = venv.join(".gitignore");
+    std::fs::write(&nested_ignore, "*\n").unwrap();
+    let mut filter = TreeFilter::new(&f.root).unwrap();
+
+    // An edit without a delivered event lets us tell whether an unrelated
+    // event reloaded all the rules.
+    std::fs::write(&root_ignore, ".venv/\nnew.txt\n").unwrap();
+    assert!(!filter.is_relevant(&venv.join("cache.pyc")));
+    assert!(filter.is_relevant(&f.root.join("new.txt")));
+    std::fs::write(&nested_ignore, "*.pyc\n").unwrap();
+    assert!(!filter.is_relevant(&nested_ignore));
+    assert!(filter.is_relevant(&f.root.join("new.txt")));
+
+    assert!(filter.is_relevant(&root_ignore));
+    assert!(!filter.is_relevant(&f.root.join("new.txt")));
+
+    std::fs::remove_file(&root_ignore).unwrap();
+    assert!(
+        filter.is_relevant(&venv.join("README")),
+        "a missed outer deletion is detected before pruning"
+    );
+}
+
+#[test]
+fn a_nested_negation_does_not_reveal_an_ignored_child_directory() {
+    let f = fixture();
+    let root_ignore = f.root.join(".gitignore");
+    let app = f.root.join("packages/app");
+    let venv = app.join(".venv");
+    std::fs::create_dir_all(&venv).unwrap();
+    std::fs::write(&root_ignore, ".venv/\n").unwrap();
+    std::fs::write(f.root.join("packages/.gitignore"), "!app/\n").unwrap();
+    let nested_ignore = venv.join(".gitignore");
+    std::fs::write(&nested_ignore, "*.pyc\n").unwrap();
+    let mut filter = TreeFilter::new(&f.root).unwrap();
+
+    let probe = app.join("probe.txt");
+    std::fs::write(&root_ignore, ".venv/\nprobe.txt\n").unwrap();
+    assert!(!filter.is_relevant(&venv.join("cache.pyc")));
+    assert!(!filter.is_relevant(&nested_ignore));
+    assert!(
+        filter.is_relevant(&probe),
+        "ignored writes did not reload rules"
+    );
+    assert!(filter.is_relevant(&root_ignore));
+    assert!(!filter.is_relevant(&probe));
+}
+
+#[test]
+fn a_root_negation_does_not_override_excludes_for_a_child_directory() {
+    let f = fixture();
+    let venv = f.root.join("app/.venv");
+    std::fs::create_dir_all(&venv).unwrap();
+    let root_ignore = f.root.join(".gitignore");
+    std::fs::write(&root_ignore, "/*\n!/app/\n").unwrap();
+    std::fs::write(f.root.join(".git/info/exclude"), ".venv/\n").unwrap();
+    let nested_ignore = venv.join(".gitignore");
+    std::fs::write(&nested_ignore, "*.pyc\n").unwrap();
+    let mut filter = TreeFilter::new(&f.root).unwrap();
+
+    assert!(!filter.is_relevant(&venv.join("cache.pyc")));
+    assert!(!filter.is_relevant(&nested_ignore));
+    assert!(filter.is_relevant(&f.root.join("app/visible.txt")));
+}
+
+#[test]
+fn a_negation_inside_an_excluded_ancestor_cannot_reveal_a_subdirectory() {
+    let f = fixture();
+    let lib = f.root.join("node_modules/a/lib");
+    std::fs::create_dir_all(&lib).unwrap();
+    std::fs::write(f.root.join(".gitignore"), "node_modules/\n!lib/\n").unwrap();
+    let nested_ignore = lib.join(".gitignore");
+    std::fs::write(&nested_ignore, "*.log\n").unwrap();
+    let mut filter = TreeFilter::new(&f.root).unwrap();
+
+    assert!(!filter.is_relevant(&lib.join("debug.log")));
+    assert!(!filter.is_relevant(&nested_ignore));
+}
+
+#[test]
+fn info_exclude_takes_precedence_over_core_excludes_file() {
+    let f = fixture();
+    let excludes = f._tmp.path().join("global-ignore");
+    std::fs::write(&excludes, "build/\n").unwrap();
+    git(
+        &f.root,
+        &["config", "core.excludesFile", excludes.to_str().unwrap()],
+    );
+    std::fs::write(f.root.join(".git/info/exclude"), "!build/\n").unwrap();
+    let build = f.root.join("build");
+    std::fs::create_dir(&build).unwrap();
+    let ignore = build.join(".gitignore");
+    std::fs::write(&ignore, "").unwrap();
+    let mut filter = TreeFilter::new(&f.root).unwrap();
+
+    let probe = build.join("cache.tmp");
+    assert!(filter.is_relevant(&probe));
+    std::fs::write(&ignore, "*.tmp\n").unwrap();
+    assert!(filter.is_relevant(&ignore));
+    assert!(!filter.is_relevant(&probe));
+}
+
+#[test]
+fn dot_ignore_does_not_prune_nested_gitignore_rules() {
+    let f = fixture();
+    let vendor = f.root.join("vendor");
+    std::fs::create_dir(&vendor).unwrap();
+    std::fs::write(f.root.join(".ignore"), "vendor/\n").unwrap();
+    std::fs::write(vendor.join(".gitignore"), "*.tmp\n").unwrap();
+    let root_ignore = f.root.join(".gitignore");
+    std::fs::write(&root_ignore, "").unwrap();
+    let mut filter = TreeFilter::new(&f.root).unwrap();
+
+    let probe = f.root.join("new.txt");
+    std::fs::write(&root_ignore, "new.txt\n").unwrap();
+    assert!(!filter.is_relevant(&vendor.join("cache.tmp")));
+    assert!(
+        filter.is_relevant(&probe),
+        "vendor writes did not reload rules"
+    );
+    assert!(filter.is_relevant(&root_ignore));
+    assert!(!filter.is_relevant(&probe));
+}
+
+#[test]
+fn self_ignoring_gitignore_filters_cache_paths_and_reloads_when_deleted() {
+    let f = fixture();
+    let cache = f.root.join(".pytest_cache");
+    std::fs::create_dir(&cache).unwrap();
+    let ignore = cache.join(".gitignore");
+    std::fs::write(&ignore, "*\n").unwrap();
+    let file = cache.join("lastfailed");
+    std::fs::write(&file, "{}\n").unwrap();
+    let mut filter = TreeFilter::new(&f.root).unwrap();
+
+    assert!(!filter.is_relevant(&file));
+    std::fs::remove_file(&ignore).unwrap();
+    assert!(filter.is_relevant(&file), "a missed deletion is detected");
+    std::fs::write(&ignore, "*\n").unwrap();
+    assert!(!filter.is_relevant(&file), "a missed creation is detected");
+    std::fs::remove_file(&ignore).unwrap();
+    assert!(filter.is_relevant(&ignore), "the deletion refreshes");
+    assert!(filter.is_relevant(&file));
+}
+
+#[test]
+fn editing_a_tracked_nested_gitignore_reloads_negation_rules() {
+    let f = fixture();
+    let sub = f.root.join("sub");
+    std::fs::create_dir(&sub).unwrap();
+    let ignore = sub.join(".gitignore");
+    std::fs::write(&ignore, "*.log\n").unwrap();
+    git(&f.root, &["add", "sub/.gitignore"]);
+    let keep = sub.join("keep.log");
+    let skip = sub.join("skip.log");
+    std::fs::write(&keep, "keep\n").unwrap();
+    std::fs::write(&skip, "skip\n").unwrap();
+    let mut filter = TreeFilter::new(&f.root).unwrap();
+
+    assert!(!filter.is_relevant(&keep));
+    std::fs::write(&ignore, "*.log\n!keep.log\n").unwrap();
+    assert!(filter.is_relevant(&ignore));
+    assert!(filter.is_relevant(&keep));
+    assert!(!filter.is_relevant(&skip));
+}
+
+#[test]
 fn a_tracked_symlink_retargeted_outside_the_root_fires() {
     let f = fixture();
     let one = f._tmp.path().join("one");

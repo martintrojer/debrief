@@ -13,8 +13,8 @@
 //! untracked path counts unless git ignores it (nested `.gitignore`s,
 //! `info/exclude`, `core.excludesFile`, via the `ignore` crate); a tracked
 //! path always counts. Paths are judged as named, never through a final
-//! symlink. A change to any ignore file rebuilds the rules and counts; a
-//! change to the index marks the tracked set stale.
+//! symlink. A change to an active ignore file rebuilds the rules and
+//! counts. A change to the index marks the tracked set stale.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -403,10 +403,13 @@ impl TreeFilter {
     }
 
     fn is_ignore_file(&self, path: &Path) -> bool {
-        let nested = path.file_name().is_some_and(|n| n == ".gitignore")
-            && path.starts_with(&self.root)
-            && !path.starts_with(&self.git_dir);
-        nested || self.global.iter().any(|g| g == path)
+        self.global.iter().any(|g| g == path)
+            || (path.file_name().is_some_and(|n| n == ".gitignore")
+                && path.starts_with(&self.root)
+                && !path.starts_with(&self.git_dir)
+                && path
+                    .parent()
+                    .is_some_and(|dir| !self.rules.ignored(dir, true)))
     }
 
     /// Whether a change to `path` should refresh the working copy. The
@@ -439,7 +442,9 @@ impl TreeFilter {
         if self.rules.stale_for(&self.root, path) {
             self.rules = Rules::build(&self.root, &self.git_dir, &self.global);
         }
-        if !self.rules.ignored(path) {
+        // git sees a symlink as a file, wherever it points.
+        let is_dir = path.symlink_metadata().is_ok_and(|m| m.is_dir());
+        if !self.rules.ignored(path, is_dir) {
             return true;
         }
         self.is_tracked(path)
@@ -460,10 +465,12 @@ impl Rules {
             })
             .build();
         for e in walk.flatten() {
-            if e.file_name() == ".gitignore" && e.file_type().is_some_and(|t| t.is_file()) {
-                let (gi, _) = Gitignore::new(e.path());
-                let dir = e.path().parent().unwrap_or(root).to_path_buf();
-                nested.push((dir, gi));
+            if e.file_type().is_some_and(|t| t.is_dir())
+                && let Some(file) = gitignore_in(e.path())
+            {
+                // The walk can filter out a .gitignore that ignores itself.
+                let (gi, _) = Gitignore::new(&file);
+                nested.push((e.into_path(), gi));
             }
         }
         nested.sort_by_key(|(d, _)| std::cmp::Reverse(d.components().count()));
@@ -482,20 +489,28 @@ impl Rules {
     /// Whether a `.gitignore` between `root` and `path` appeared or went
     /// away since these rules were built.
     fn stale_for(&self, root: &Path, path: &Path) -> bool {
-        path.ancestors()
+        let ancestors: Vec<_> = path
+            .ancestors()
             .skip(1)
             .take_while(|d| d.starts_with(root))
-            .any(|d| {
-                let known = self.nested.iter().any(|(n, _)| n == d);
-                known != d.join(".gitignore").is_file()
-            })
+            .collect();
+        for dir in ancestors.into_iter().rev() {
+            // Git skips ignore files in excluded directories. Check from
+            // the root so changed outer rules get noticed before pruning.
+            if self.ignored(dir, true) {
+                return false;
+            }
+            let known = self.nested.iter().any(|(d, _)| d == dir);
+            if known != gitignore_in(dir).is_some() {
+                return true;
+            }
+        }
+        false
     }
 
     /// git's verdict on `path` (or a parent dir of it): the deepest
     /// `.gitignore` with an opinion wins, then the repo-wide rules.
-    fn ignored(&self, path: &Path) -> bool {
-        // git sees a symlink as a file, wherever it points.
-        let is_dir = path.symlink_metadata().is_ok_and(|m| m.is_dir());
+    fn ignored(&self, path: &Path, is_dir: bool) -> bool {
         for (dir, gi) in &self.nested {
             if !path.starts_with(dir) || path == dir {
                 continue;
@@ -516,6 +531,14 @@ impl Rules {
             .matched_path_or_any_parents(path, is_dir)
             .is_ignore()
     }
+}
+
+fn gitignore_in(dir: &Path) -> Option<PathBuf> {
+    let path = dir.join(".gitignore");
+    // Git only reads regular .gitignore files and does not follow symlinks.
+    path.symlink_metadata()
+        .is_ok_and(|m| m.is_file())
+        .then_some(path)
 }
 
 /// git's default `core.excludesFile`: `$XDG_CONFIG_HOME/git/ignore`, else

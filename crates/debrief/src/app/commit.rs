@@ -250,6 +250,12 @@ pub enum Focus {
 /// The open commit.
 pub struct CommitView {
     pub(super) commit: String,
+    /// The jj working-copy revision shown in this view.
+    pub(super) jj_working: Option<CommitInfo>,
+    /// The next `@` revision, applied together with its diff.
+    next_working_commit: Option<CommitInfo>,
+    /// Follow the current revision after a selection or draft closes.
+    jj_follow_after_hold: bool,
     /// Tags the worker's answer; a different one is stale.
     pub(super) request: u64,
     pub(super) loading: bool,
@@ -314,9 +320,8 @@ pub struct CommitView {
     pub(super) base: Option<CommitInfo>,
     /// A reload in place: the cursor row to keep once the diff loads.
     pub(super) keep_row: Option<usize>,
-    /// A `T` reload: the line to put the cursor back on once it loads,
-    /// and the cursor's row on screen to keep.
-    pub(super) keep_anchor: Option<(Anchor, usize)>,
+    /// A reload in place: the line and screen offset to restore.
+    keep_anchor: Option<KeepAnchor>,
     /// A saved or captured view to put back once the diff loads.
     pub(super) restore: Option<super::session::Restore>,
     /// Side by side wanted: the layout `set_diff` builds.
@@ -329,6 +334,13 @@ pub struct CommitView {
 }
 
 pub(super) use crate::session::Anchor;
+
+struct KeepAnchor {
+    anchor: Anchor,
+    screen_offset: usize,
+    /// A snapshot can move a line within the same file.
+    text: Option<String>,
+}
 
 /// The file-list row its view keeps on screen: the selection while the
 /// list has the keys (`true`), else the diff cursor's file.
@@ -358,6 +370,9 @@ impl CommitView {
     fn new(commit: String, request: u64) -> Self {
         CommitView {
             commit,
+            jj_working: None,
+            next_working_commit: None,
+            jj_follow_after_hold: false,
             request,
             loading: true,
             diff: None,
@@ -471,10 +486,29 @@ impl CommitView {
         })
     }
 
-    /// The row of `a` in the current rows: the same line when it is still
-    /// shown, else the nearest line of the same file (by that side's line
-    /// number), else the file's header.
-    pub(super) fn anchor_row(&self, a: &Anchor) -> Option<usize> {
+    pub(super) fn keep_anchor_at_top(&mut self, anchor: Anchor) {
+        self.keep_anchor = Some(KeepAnchor {
+            anchor,
+            screen_offset: 0,
+            text: None,
+        });
+    }
+
+    fn keep_anchor(&self, match_text: bool) -> Option<KeepAnchor> {
+        let anchor = self.anchor()?;
+        let text = (match_text && matches!(anchor, Anchor::Line { .. }))
+            .then(|| self.rows[self.cur.row].text.clone());
+        Some(KeepAnchor {
+            anchor,
+            screen_offset: self.screen_offset(),
+            text,
+        })
+    }
+
+    /// Find the anchor's row. When given the original line's text, prefer
+    /// a nearby match in the same file and side, then fall back to line numbers.
+    fn anchor_row(&self, a: &Anchor, text: Option<&str>) -> Option<usize> {
+        const TEXT_MATCH_RADIUS: u32 = 5;
         let diff = self.diff.as_ref()?;
         let (path, new, line) = match a {
             Anchor::Row(r) => return Some(*r),
@@ -494,9 +528,13 @@ impl CommitView {
         self.rows
             .iter()
             .enumerate()
-            .filter_map(|(i, r)| side(r).map(|n| (i, n.abs_diff(want))))
-            .min_by_key(|&(_, d)| d)
-            .map(|(i, _)| i)
+            .filter_map(|(i, r)| {
+                let distance = side(r)?.abs_diff(want);
+                let nearby_match = distance <= TEXT_MATCH_RADIUS && text == Some(r.text.as_str());
+                Some((i, !nearby_match, distance))
+            })
+            .min_by_key(|&(_, no_nearby_match, distance)| (no_nearby_match, distance))
+            .map(|(i, _, _)| i)
             .or(header)
     }
 
@@ -535,7 +573,10 @@ impl Landing {
     /// Where the load of `v` lands under the path filter `filter`.
     fn of(v: &CommitView, filter: Option<&str>) -> Self {
         let anchor = match &v.keep_anchor {
-            Some((Anchor::File(path) | Anchor::Line { path, .. }, _)) => Some(path.clone()),
+            Some(KeepAnchor {
+                anchor: Anchor::File(path) | Anchor::Line { path, .. },
+                ..
+            }) => Some(path.clone()),
             _ => None,
         };
         let cursor = || {
@@ -691,8 +732,8 @@ fn spawn_working(
 impl App {
     /// Open the log's commit `i`: mark it seen, switch screens and start
     /// loading its diff. With no event sender (unit tests) it loads here.
-    /// The working copy is brought up to date first: git re-reads it, jj
-    /// snapshots and opens the current `@`.
+    /// Git re-reads the working copy. JJ opens `@` at the current pin and
+    /// updates it when the snapshot finishes.
     pub(super) fn open_index(&mut self, i: usize) {
         let Some(row) = self.rows.get(i) else {
             return;
@@ -724,7 +765,12 @@ impl App {
             Kind::Jj => {
                 self.reload(true);
                 match self.working_index() {
-                    Some(i) => self.open_row(i, true),
+                    Some(i) => {
+                        if let Some(pending) = &mut self.jj_snapshot_pending {
+                            pending.entered_change.clone_from(&self.rows[i].info.change);
+                        }
+                        self.open_row(i, true);
+                    }
                     None => self.set_status("@ is not in the log"),
                 }
             }
@@ -778,6 +824,7 @@ impl App {
         let request = self.enter_view(i);
         if let Some(v) = &mut self.commit {
             v.working = working;
+            v.jj_working = working.then(|| self.rows[i].info.clone());
         }
         self.start_show(request);
     }
@@ -785,7 +832,11 @@ impl App {
     /// Load the open view's commit (on the worker when there is a sender).
     fn start_show(&mut self, request: u64) {
         let Some(v) = &self.commit else { return };
-        let id = v.commit.clone();
+        let id = v
+            .next_working_commit
+            .as_ref()
+            .map_or(&v.commit, |next| &next.commit)
+            .clone();
         let key = (!v.working).then(|| (id.clone(), self.context));
         let colour = self.colour(key);
         match self.sender.clone() {
@@ -965,17 +1016,20 @@ impl App {
     }
 
     /// `r` in the commit view, and a return from the editor or a launcher:
-    /// reload the log (jj: snapshot first) and, on the working copy, its
+    /// reload the log and, on the working copy, its
     /// diff in place, keeping the cursor row; a clean git tree closes the
     /// view when the diff comes back empty. Other commits stay as shown.
     pub(super) fn reload_view(&mut self) {
         self.reload(true);
+        if self.jj_snapshot_pending.is_some() {
+            return;
+        }
         let Some(v) = self.commit.as_ref().filter(|v| v.working) else {
             return;
         };
-        let row = v.cur.row;
         match self.vcs.kind() {
             Kind::Git => {
+                let row = v.cur.row;
                 self.next_request += 1;
                 let request = self.next_request;
                 if let Some(v) = &mut self.commit {
@@ -985,24 +1039,53 @@ impl App {
                 self.start_working(request);
             }
             Kind::Jj => {
-                let Some(id) = self
-                    .working_index()
-                    .map(|i| self.rows[i].info.commit.clone())
-                else {
-                    return self.set_status("@ is not in the log");
-                };
-                self.next_request += 1;
-                let request = self.next_request;
-                if let Some(v) = &mut self.commit {
-                    v.request = request;
-                    v.commit = id;
-                    v.keep_row = Some(row);
-                    v.loading = true;
+                if let Some(at) = self.jj_working_update() {
+                    self.reload_jj_working_view(at);
                 }
-                self.commit_reindex();
-                self.start_show(request);
             }
         }
+    }
+
+    /// The current `@`, if it still names the change opened in this view.
+    fn jj_working_update(&mut self) -> Option<CommitInfo> {
+        let change = self.commit.as_ref()?.jj_working.as_ref()?.change.as_ref()?;
+        let Some(at) = self.jj_working_info().cloned() else {
+            self.set_status("@ is not in the log");
+            return None;
+        };
+        (at.change.as_ref() == Some(change)).then_some(at)
+    }
+
+    /// Update the open `@` when its snapshot changed. Keep a selection or
+    /// comment draft on its old rows until it closes.
+    pub(super) fn follow_jj_working(&mut self) {
+        let Some(at) = self.jj_working_update() else {
+            return;
+        };
+        let held = self.follow_held();
+        let Some(v) = &mut self.commit else { return };
+        let target = v
+            .next_working_commit
+            .as_ref()
+            .map_or(&v.commit, |c| &c.commit);
+        if at.commit != *target || (!v.loading && v.diff.is_none()) {
+            if held {
+                v.jj_follow_after_hold = true;
+            } else {
+                self.reload_jj_working_view(at);
+            }
+        }
+    }
+
+    fn reload_jj_working_view(&mut self, at: CommitInfo) {
+        self.next_request += 1;
+        let request = self.next_request;
+        if let Some(v) = &mut self.commit {
+            v.request = request;
+            v.next_working_commit = Some(at);
+            v.loading = true;
+        }
+        self.start_show(request);
     }
 
     /// git, the tree watcher under `[view] follow_working`: reload an open
@@ -1027,7 +1110,7 @@ impl App {
         else {
             return false;
         };
-        let anchor = v.anchor().map(|a| (a, v.screen_offset()));
+        let anchor = v.keep_anchor(false);
         let row = v.cur.row;
         self.next_request += 1;
         let request = self.next_request;
@@ -1052,9 +1135,16 @@ impl App {
     /// After a key: a tree change that waited on V or the comment box
     /// reloads now that they are closed.
     pub(super) fn follow_resume(&mut self) {
-        if self.follow_stale && !self.follow_held() {
-            self.follow_stale = false;
+        if self.follow_held() {
+            return;
+        }
+        if std::mem::take(&mut self.follow_stale) {
             self.working_follow();
+        }
+        if let Some(v) = &mut self.commit
+            && std::mem::take(&mut v.jj_follow_after_hold)
+        {
+            self.follow_jj_working();
         }
     }
 
@@ -1070,7 +1160,7 @@ impl App {
             Context::Default => "hunks",
         });
         let Some(v) = &self.commit else { return };
-        let anchor = v.anchor().map(|a| (a, v.screen_offset()));
+        let anchor = v.keep_anchor(false);
         let working = v.working;
         self.next_request += 1;
         let request = self.next_request;
@@ -1099,14 +1189,37 @@ impl App {
 
     /// A worker's answer: show it if its view is still open.
     pub(super) fn loaded(&mut self, request: u64, result: Result<CommitDiff, String>) {
+        let held = self.follow_held();
         let Some(v) = self.commit.as_mut().filter(|v| v.request == request) else {
             return;
         };
         if !matches!(self.screen, Screen::Commit(_)) {
             return;
         }
+        let next_commit = v.next_working_commit.take();
+        let next_commit = match next_commit {
+            Some(_) if held => {
+                // The worker may still send colours for the discarded diff.
+                self.next_request += 1;
+                v.request = self.next_request;
+                v.loading = false;
+                v.keep_row = None;
+                v.keep_anchor = None;
+                v.jj_follow_after_hold = true;
+                return;
+            }
+            next => next,
+        };
         match result {
             Ok(diff) => {
+                if let Some(at) = next_commit {
+                    if v.diff.is_some() {
+                        v.keep_row = Some(v.cur.row);
+                        v.keep_anchor = v.keep_anchor(true);
+                    }
+                    v.commit.clone_from(&at.commit);
+                    v.jj_working = Some(at);
+                }
                 let keep = v.keep_row.take();
                 let anchor = v.keep_anchor.take();
                 let fresh = keep.is_none() && anchor.is_none() && v.restore.is_none();
@@ -1118,7 +1231,10 @@ impl App {
                     v.cursor_to_top();
                 }
                 // Side by side: the anchor's line is on its side.
-                if let Some((Anchor::Line { side, .. }, _)) = &anchor
+                if let Some(KeepAnchor {
+                    anchor: Anchor::Line { side, .. },
+                    ..
+                }) = &anchor
                     && v.split_side().is_some_and(|s| s != *side)
                 {
                     v.swap_side();
@@ -1126,11 +1242,11 @@ impl App {
                 if let Some(row) = keep {
                     v.goto_row(row.min(v.rows.len().saturating_sub(1)));
                 }
-                if let Some((row, on_screen)) =
-                    anchor.and_then(|(a, y)| Some((v.anchor_row(&a)?, y)))
+                if let Some(anchor) = anchor
+                    && let Some(row) = v.anchor_row(&anchor.anchor, anchor.text.as_deref())
                 {
                     v.goto_row(row.min(v.rows.len().saturating_sub(1)));
-                    v.set_screen_offset(on_screen);
+                    v.set_screen_offset(anchor.screen_offset);
                 }
                 let pick = v.goto_comment.take();
                 let restore = v.restore.take();
@@ -1155,7 +1271,8 @@ impl App {
             }
             Err(e) => {
                 v.loading = false;
-                let short = v.commit.get(..8).unwrap_or(&v.commit).to_string();
+                let id = next_commit.as_ref().map_or(&v.commit, |at| &at.commit);
+                let short = id.get(..8).unwrap_or(id).to_string();
                 self.set_status(format!("cannot show {short}: {e}"));
             }
         }
@@ -1229,9 +1346,17 @@ impl App {
         }
     }
 
-    /// The log row of view `v`: the working copy's row, else its commit's.
+    /// The log row of view `v`: the working copy's row while it still
+    /// represents this view, else the row of its commit.
     pub(super) fn view_index(&self, v: &CommitView) -> Option<usize> {
-        if v.working {
+        if let Some(at) = &v.jj_working {
+            if let Some(i) = self
+                .working_index()
+                .filter(|&i| self.rows[i].info.change == at.change)
+            {
+                return Some(i);
+            }
+        } else if v.working {
             return self.working_index();
         }
         self.rows.iter().position(|r| r.info.commit == v.commit)
@@ -1278,13 +1403,15 @@ impl App {
         self.commit.as_ref().map(|v| v.commit.as_str())
     }
 
-    /// The open commit's log row, unless it is git's working-copy row
-    /// (whose summary is made up, not a subject).
-    fn open_log_row(&self) -> Option<&super::Row> {
+    /// The displayed revision's metadata, when available.
+    fn open_commit_info(&self) -> Option<&CommitInfo> {
         let v = self.commit.as_ref()?;
-        self.view_index(v)
-            .and_then(|i| self.rows.get(i))
-            .filter(|r| r.info.commit != super::WORKING_ID)
+        v.jj_working.as_ref().or_else(|| {
+            self.view_index(v)
+                .and_then(|i| self.rows.get(i))
+                .filter(|r| r.info.commit != super::WORKING_ID)
+                .map(|r| &r.info)
+        })
     }
 
     /// The open commit's short ID as the log shows it (jj: the change ID),
@@ -1295,8 +1422,8 @@ impl App {
         if v.commit == super::WORKING_ID {
             return Some("working copy".to_string());
         }
-        Some(match self.open_log_row() {
-            Some(r) => super::short_id(&r.info).to_string(),
+        Some(match self.open_commit_info() {
+            Some(info) => super::short_id(info).to_string(),
             None => v.commit.get(..8).unwrap_or(&v.commit).to_string(),
         })
     }
@@ -1307,10 +1434,10 @@ impl App {
     /// without a description): the header row hides.
     pub fn commit_header(&self) -> Option<(String, Subject<'_>)> {
         let v = self.commit.as_ref()?;
-        let row = self.open_log_row();
+        let info = self.open_commit_info();
         let id = self.commit_short_id()?;
-        let line = row
-            .map(|r| r.info.summary.as_str())
+        let line = info
+            .map(|info| info.summary.as_str())
             .filter(|s| !s.trim().is_empty())
             .or_else(|| v.diff.as_ref()?.message.lines().next())
             .unwrap_or("");

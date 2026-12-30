@@ -359,10 +359,9 @@ fn jj_snapshot_and_no_snapshot() {
         position(s).is_some_and(|p| p.starts_with("2/"))
     });
     tmux.keys(&["gg", "Enter"]);
-    let screen = tmux.wait_for("@ open", |s| {
-        s.contains("nothing to show") || s.contains("1/")
-    });
+    let screen = tmux.wait_for("@ open", |s| s.contains("nothing to show"));
     assert!(!screen.contains("unsnapshotted"), "{screen}");
+    tmux.keys(&["r"]);
     tmux.keys(&["q"]);
     tmux.wait_for("the log", |s| s.contains("jj first"));
     assert_eq!(tmux.quit(&status), "0");
@@ -379,6 +378,96 @@ fn jj_snapshot_and_no_snapshot() {
     tmux.wait_for("the edit", |s| s.contains("+ unsnapshotted"));
     tmux.keys(&["q"]);
     tmux.wait_for("the log", |s| s.contains("jj first"));
+    assert_eq!(tmux.quit(&status), "0");
+}
+
+#[test]
+fn jj_paints_and_opens_at_during_a_snapshot() {
+    use std::os::unix::fs::PermissionsExt;
+
+    if !have_jj() {
+        return;
+    }
+    let e = JjEnv::with_history(&[("jj first", vec![w("a.txt", "one\n")])], &[], 1);
+    e.write("a.txt", "one\nfirst edit\n");
+    let dir = e.root.parent().unwrap();
+    let jj = std::env::split_paths(&std::env::var_os("PATH").unwrap())
+        .map(|p| p.join("jj"))
+        .find(|p| p.is_file())
+        .unwrap();
+    let bin = dir.join("bin");
+    std::fs::create_dir(&bin).unwrap();
+    let gate = bin.join("jj");
+    let calls = dir.join("calls");
+    let run = dir.join("run");
+    let captured = dir.join("captured");
+    let finish = dir.join("finish");
+    // Hold the first snapshot before and after it runs, while real jj
+    // answers every read. Removing the fixture also releases the script.
+    std::fs::write(
+        &gate,
+        format!(
+            "#!/bin/sh\n\
+             case \"$*\" in\n\
+             *' util snapshot')\n\
+               printf 'snapshot\\n' >> {calls}\n\
+               if mkdir {first} 2>/dev/null; then\n\
+                 while [ ! -f {run} ]; do [ -d {dir} ] || exit 1; sleep 0.02; done\n\
+                 {jj} \"$@\" || exit $?\n\
+                 touch {captured}\n\
+                 while [ ! -f {finish} ]; do [ -d {dir} ] || exit 1; sleep 0.02; done\n\
+                 exit 0\n\
+               fi;;\n\
+             esac\n\
+             exec {jj} \"$@\"\n",
+            first = quote(&dir.join("first")),
+            dir = quote(dir),
+            calls = quote(&calls),
+            run = quote(&run),
+            captured = quote(&captured),
+            finish = quote(&finish),
+            jj = quote(&jj),
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&gate, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let env = format!(
+        "JJ_CONFIG={} PATH={}:\"$PATH\"",
+        quote(Path::new(&e.cfg)),
+        quote(&bin)
+    );
+    let status = dir.join("status");
+    let Some(tmux) = start(&e.root, &dir.join("cache"), &status, &env) else {
+        return;
+    };
+
+    tmux.wait_for("the log with a blocked snapshot", |s| {
+        calls.exists() && s.contains("jj first")
+    });
+    tmux.keys(&["gg", "Enter"]);
+    tmux.wait_for("the pinned @ diff", |s| s.contains("nothing to show"));
+    std::fs::write(run, "").unwrap();
+    tmux.wait_for("the snapshot to capture the first edit", |_| {
+        captured.exists()
+    });
+
+    // The in-flight result cannot contain this new edit. Several explicit
+    // refreshes should coalesce into one further snapshot after it returns.
+    e.write("a.txt", "one\nlate edit\n");
+    tmux.keys(&["r", "r", "q"]);
+    tmux.wait_for("the log again", |s| s.contains("jj first"));
+    tmux.keys(&["gg", "Enter"]);
+    tmux.wait_for("@ reopened before the snapshot returns", |s| {
+        s.contains("nothing to show") || s.contains("+ first edit")
+    });
+    assert_eq!(std::fs::read_to_string(&calls).unwrap().lines().count(), 1);
+    std::fs::write(finish, "").unwrap();
+    tmux.wait_for("the current edit in the open @ diff", |s| {
+        s.contains("+ late edit")
+    });
+    assert_eq!(std::fs::read_to_string(calls).unwrap().lines().count(), 2);
+    tmux.keys(&["q"]);
+    tmux.wait_for("the refreshed log", |s| s.contains("jj first"));
     assert_eq!(tmux.quit(&status), "0");
 }
 

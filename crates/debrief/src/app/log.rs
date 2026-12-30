@@ -4,8 +4,9 @@
 //! The working copy: git gets a synthetic row on
 //! top while the tree is dirty (under a path filter, while something
 //! under the path is), never seen or new; jj marks the row of
-//! this workspace's `@`. Loading snapshots jj first; a snapshot
-//! error goes to the status line and the log loads from the last pin.
+//! this workspace's `@`. With an event sender, jj snapshots on a worker
+//! and the log starts from its current pin. A snapshot error goes to the
+//! status line and leaves that pin in place.
 //!
 //! git's row (dirty or not, and its file count) comes from
 //! [`Vcs::working_status`](crate::vcs::Vcs::working_status), never the
@@ -180,6 +181,24 @@ enum Move {
     Bottom,
 }
 
+#[derive(Default)]
+pub(super) struct JjSnapshot {
+    again: bool,
+    /// The working-copy change caught up on the first run, including under a path filter.
+    first_run_change: Option<String>,
+    /// The working-copy change marked seen by Enter.
+    pub(super) entered_change: Option<String>,
+}
+
+impl JjSnapshot {
+    pub(super) fn first_run(change: Option<String>) -> Self {
+        Self {
+            first_run_change: change,
+            ..Self::default()
+        }
+    }
+}
+
 #[derive(Debug)]
 struct Moved {
     from: Option<RowKey>,
@@ -213,9 +232,9 @@ fn infos(rows: &[Row]) -> Vec<CommitInfo> {
 
 impl App {
     /// Read the log from the VCS, without jj's root commit; a zero parent
-    /// counts as no parent. First brings the VCS up to date (`snapshot`:
-    /// jj snapshots the working copy), then reads the working copy: git's
-    /// changes, jj's `@`. Errors in either go to the status line.
+    /// counts as no parent. First refreshes the VCS, then reads the
+    /// working copy: git's changes, jj's `@`. A synchronous jj refresh
+    /// snapshots the working copy when `snapshot` is set.
     pub(super) fn load(&mut self, snapshot: bool) -> anyhow::Result<Vec<CommitInfo>> {
         self.refresh(snapshot);
         self.branch_refresh();
@@ -227,6 +246,100 @@ impl App {
     pub(super) fn refresh(&mut self, snapshot: bool) {
         if let Err(e) = self.vcs.refresh(snapshot) {
             self.set_status(format!("{e:#}"));
+        }
+    }
+
+    pub(super) fn jj_snapshots(&self) -> bool {
+        self.vcs.kind() == Kind::Jj && self.vcs.open_options().snapshot
+    }
+
+    /// Schedule an interactive snapshot. Requests during a pass share one
+    /// follow-up so a refresh made after jj read the tree still takes effect.
+    pub(super) fn request_jj_snapshot(&mut self, mut snapshot: JjSnapshot) -> bool {
+        let Some(tx) = self.sender.clone().filter(|_| self.jj_snapshots()) else {
+            return false;
+        };
+        if let Some(pending) = &mut self.jj_snapshot_pending {
+            pending.again = true;
+            return true;
+        }
+        snapshot.again = false;
+        self.jj_snapshot_pending = Some(snapshot);
+        let (root, opts, pin) = (
+            self.vcs.root().to_path_buf(),
+            self.vcs.open_options(),
+            self.vcs.pinned_op(),
+        );
+        std::thread::spawn(move || {
+            let result = crate::vcs::reopen(&root, opts, pin)
+                .and_then(|vcs| vcs.refresh(true))
+                .map_err(|e| format!("{e:#}"));
+            let _ = tx.send(AppEvent::JjSnapshotFinished(result));
+        });
+        true
+    }
+
+    pub(super) fn jj_snapshot_finished(&mut self, result: Result<(), String>) {
+        let Some(mut pending) = self.jj_snapshot_pending.take() else {
+            return;
+        };
+        match result {
+            Ok(()) => {
+                // A newer external operation may have landed while the
+                // event was queued. Read the current head without snapshotting.
+                match self.reload_now(false) {
+                    Ok(()) => {
+                        self.mark_jj_snapshot_seen(&pending);
+                        // First-run catch-up covers only the startup pass.
+                        pending.first_run_change = None;
+                        self.follow_jj_working();
+                    }
+                    Err(e) => self.set_status(format!("reload failed: {e:#}")),
+                }
+            }
+            Err(e) => self.set_status(e),
+        }
+        if pending.again {
+            self.request_jj_snapshot(pending);
+        }
+    }
+
+    pub(super) fn jj_working_info(&self) -> Option<&CommitInfo> {
+        self.all_rows.iter().find(|r| r.working).map(|r| &r.info)
+    }
+
+    fn mark_jj_snapshot_seen(&mut self, pending: &JjSnapshot) {
+        let first_run_change = pending.first_run_change.as_deref();
+        let entered_change = pending.entered_change.as_deref();
+        let open_change = self
+            .commit
+            .as_ref()
+            .and_then(|v| v.jj_working.as_ref())
+            .and_then(|at| at.change.as_deref());
+        let seen_changes = [first_run_change, entered_change, open_change];
+        if seen_changes.iter().all(Option::is_none) {
+            return;
+        }
+        let at = match self.jj_working_info() {
+            Some(at) => at
+                .change
+                .as_deref()
+                .is_some_and(|change| seen_changes.contains(&Some(change)))
+                .then(|| at.clone()),
+            // Startup catches up the unfiltered log too.
+            None => first_run_change.and_then(|change| {
+                self.vcs
+                    .log(Some(self.working_commit.as_deref()?), 1)
+                    .ok()?
+                    .into_iter()
+                    .next()
+                    .filter(|at| at.change.as_deref() == Some(change))
+            }),
+        };
+        if let Some(at) = at
+            && self.seen.status(&at) != Status::Seen
+        {
+            self.mark_info_seen(&at);
         }
     }
 
@@ -581,8 +694,25 @@ impl App {
     /// still listed (on the working copy when it was there).
     /// A page loading is dropped: the reload asks for its count.
     pub fn reload(&mut self, snapshot: bool) {
-        if let Err(e) = self.reload_strict(snapshot) {
+        if snapshot && self.request_jj_snapshot(JjSnapshot::default()) {
+            return;
+        }
+        if let Err(e) = self.reload_now(snapshot) {
             self.set_status(format!("reload failed: {e:#}"));
+        }
+    }
+
+    fn reload_now(&mut self, snapshot: bool) -> anyhow::Result<()> {
+        let interactive_jj = self.sender.is_some() && self.jj_snapshots();
+        if interactive_jj && self.vcs.pinned_op().is_none() {
+            // Startup could not read a head. Run the normal first log
+            // read once the worker or another jj process has resolved it.
+            self.vcs.refresh(false).and_then(|()| {
+                self.status.clear();
+                self.start_log().map(|_| ())
+            })
+        } else {
+            self.reload_strict(snapshot)
         }
     }
 
@@ -722,10 +852,14 @@ impl App {
         let Some(info) = self.rows.get(i).map(|r| r.info.clone()) else {
             return;
         };
+        self.mark_info_seen(&info);
+    }
+
+    fn mark_info_seen(&mut self, info: &CommitInfo) {
         if is_synthetic(&info.commit) {
             return;
         }
-        match self.seen.mark(&info) {
+        match self.seen.mark(info) {
             Ok(()) => self.restatus(),
             Err(e) => self.set_status(format!("cannot write seen state: {e}")),
         }

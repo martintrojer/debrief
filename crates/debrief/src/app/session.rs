@@ -440,7 +440,7 @@ impl App {
             _ => None,
         };
         match view.anchor {
-            Some(a) => v.keep_anchor = Some((a, 0)),
+            Some(a) => v.keep_anchor_at_top(a),
             None => v.keep_row = Some(view.row),
         }
         v.restore = Some(Restore {

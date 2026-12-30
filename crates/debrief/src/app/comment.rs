@@ -675,22 +675,22 @@ impl App {
         if let Some(b) = &v.base {
             return Ok(b.clone());
         }
-        let at = self
-            .rows
-            .iter()
-            .find(|r| r.working && r.info.commit == v.commit)
+        let at = v
+            .jj_working
+            .as_ref()
+            .or_else(|| {
+                self.rows
+                    .iter()
+                    .find(|r| r.working && r.info.commit == v.commit)
+                    .map(|r| &r.info)
+            })
             .ok_or("The working copy is no longer in the log")?;
-        let parent = at
-            .info
-            .parents
-            .first()
-            .cloned()
-            .ok_or("The working copy has no parent")?;
-        if let Some(r) = self.rows.iter().find(|r| r.info.commit == parent) {
+        let parent = at.parents.first().ok_or("The working copy has no parent")?;
+        if let Some(r) = self.rows.iter().find(|r| &r.info.commit == parent) {
             return Ok(r.info.clone());
         }
         self.vcs
-            .log(Some(&parent), 1)
+            .log(Some(parent), 1)
             .ok()
             .and_then(|l| l.into_iter().next())
             .ok_or_else(|| "Cannot read the working copy's parent".to_string())

@@ -8,6 +8,7 @@
 //! Ids are unique within a batch. [`Review::add`] never reuses an id for a
 //! root; [`Review::restore`] may bring a comment back under its former id.
 
+use std::collections::HashMap;
 use std::fs::{self, File, Metadata, OpenOptions};
 use std::io::{self, Read};
 #[cfg(unix)]
@@ -169,19 +170,27 @@ impl Review {
         let mut lock = self.lock_exclusive()?;
         let mut comments = self.read_file()?;
         let mut last = last_issued(&mut lock);
+        // Where each id is in `comments`; a hand-edited batch can repeat one.
+        let mut by_id: HashMap<u64, Vec<usize>> = HashMap::new();
+        for (i, c) in comments.iter().enumerate() {
+            by_id.entry(c.id).or_default().push(i);
+        }
+        // Ids restored below are covered by `last`.
+        let held_max = comments.iter().map(|c| c.id).max().unwrap_or(0);
         let mut out = Vec::new();
         for c in restored {
-            if comments.iter().any(|b| same_comment(b, c)) {
+            let same_id = by_id.get(&c.id);
+            if same_id.is_some_and(|at| at.iter().any(|&i| same_comment(&comments[i], c))) {
                 continue;
             }
             let old = c.id;
             let mut c = c.clone();
-            if comments.iter().any(|b| b.id == c.id) {
-                let max = comments.iter().map(|b| b.id).max().unwrap_or(0);
-                c.id = max.max(last).max(now_ms) + 1;
+            if same_id.is_some() {
+                c.id = held_max.max(last).max(now_ms) + 1;
             }
             last = last.max(c.id);
             out.push((old, c.id));
+            by_id.entry(c.id).or_default().push(comments.len());
             comments.push(c);
         }
         if !out.is_empty() {

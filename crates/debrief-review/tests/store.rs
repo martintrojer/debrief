@@ -611,3 +611,172 @@ fn restore_never_lowers_the_last_issued_id() {
     let c = r.add(note("c", 1, "three")).unwrap();
     assert!(c > b, "{c} > {b}");
 }
+
+/// Ids above any clock reading, so the fresh ids `restore` issues on a clash
+/// follow from the batch alone.
+const HIGH: u64 = 1 << 60;
+
+/// A comment as read back from disk: id and creation time already set.
+fn saved_note(id: u64, path: &str, line: u32, body: &str) -> Comment {
+    Comment {
+        id,
+        created: 1_700_000_000,
+        ..note(path, line, body)
+    }
+}
+
+/// The exact text `Review` stores for these comments, in this order.
+fn batch_text(root: &Path, comments: &[Comment]) -> String {
+    #[derive(serde::Serialize)]
+    struct Batch<'a> {
+        version: u32,
+        root: std::path::PathBuf,
+        comments: &'a [Comment],
+    }
+    serde_json::to_string_pretty(&Batch {
+        version: 1,
+        root: root.canonicalize().unwrap(),
+        comments,
+    })
+    .unwrap()
+}
+
+fn batch_file(cache: &Path) -> std::path::PathBuf {
+    lock_file(cache).with_extension("json")
+}
+
+/// Overwrites the batch as a hand edit would; returns the text written.
+fn write_batch(cache: &Path, root: &Path, comments: &[Comment]) -> String {
+    // Creates the directory and the lock, whose name the batch file shares.
+    Review::open(cache, root).unwrap().restore(&[]).unwrap();
+    let text = batch_text(root, comments);
+    fs::write(batch_file(cache), &text).unwrap();
+    text
+}
+
+fn last_id(cache: &Path) -> String {
+    fs::read_to_string(lock_file(cache)).unwrap()
+}
+
+#[test]
+fn restore_of_nothing_writes_no_batch() {
+    let (cache, root) = dirs();
+    let mut r = Review::open(cache.path(), root.path()).unwrap();
+    assert!(r.restore(&[]).unwrap().is_empty());
+    assert_eq!(json_files(cache.path()), 0);
+    assert_eq!(last_id(cache.path()), "");
+}
+
+#[test]
+fn restore_matches_every_comment_sharing_a_duplicated_id() {
+    let (cache, root) = dirs();
+    // Unsorted, and one id twice: only a hand edit leaves a batch like this.
+    let second = saved_note(HIGH, "c", 1, "second");
+    let first = saved_note(HIGH, "a", 1, "first");
+    let text = write_batch(cache.path(), root.path(), &[second.clone(), first.clone()]);
+
+    let mut r = Review::open(cache.path(), root.path()).unwrap();
+    let map = r.restore(&[first.clone(), second.clone()]).unwrap();
+    assert!(map.is_empty(), "{map:?}");
+    assert_eq!(r.comments(), [first.clone(), second.clone()]);
+    let file = batch_file(cache.path());
+    assert_eq!(fs::read_to_string(&file).unwrap(), text, "not rewritten");
+    assert_eq!(last_id(cache.path()), "");
+
+    let other = saved_note(HIGH, "b", 1, "other");
+    let map = r.restore(&[second.clone(), other.clone()]).unwrap();
+    assert_eq!(map, [(HIGH, HIGH + 1)]);
+    let other = Comment {
+        id: HIGH + 1,
+        ..other
+    };
+    let expected = [first, other, second];
+    assert_eq!(r.comments(), expected);
+    assert_eq!(
+        fs::read_to_string(&file).unwrap(),
+        batch_text(root.path(), &expected)
+    );
+    assert_eq!(last_id(cache.path()), format!("{}\n", HIGH + 1));
+}
+
+#[test]
+fn restore_sees_the_comments_and_ids_added_earlier_in_the_same_call() {
+    let (cache, root) = dirs();
+    let held = saved_note(HIGH + 5, "a", 1, "held");
+    write_batch(cache.path(), root.path(), std::slice::from_ref(&held));
+
+    let new = saved_note(HIGH + 7, "b", 1, "new");
+    let clash = saved_note(HIGH + 5, "c", 1, "clash");
+    // Has the id `clash` is about to be given.
+    let taken = saved_note(HIGH + 8, "d", 1, "taken");
+    let mut r = Review::open(cache.path(), root.path()).unwrap();
+    // `clash` comes twice: its first copy moved to another id, so the
+    // second is not yet present.
+    let incoming = [&new, &new, &clash, &taken, &clash].map(Clone::clone);
+    let map = r.restore(&incoming).unwrap();
+    assert_eq!(
+        map,
+        [
+            (HIGH + 7, HIGH + 7),
+            (HIGH + 5, HIGH + 8),
+            (HIGH + 8, HIGH + 9),
+            (HIGH + 5, HIGH + 10),
+        ]
+    );
+    let at = |id, c: &Comment| Comment { id, ..c.clone() };
+    let expected = [
+        held,
+        new,
+        at(HIGH + 8, &clash),
+        at(HIGH + 10, &clash),
+        at(HIGH + 9, &taken),
+    ];
+    assert_eq!(r.comments(), expected);
+    assert_eq!(
+        fs::read_to_string(batch_file(cache.path())).unwrap(),
+        batch_text(root.path(), &expected)
+    );
+    assert_eq!(last_id(cache.path()), format!("{}\n", HIGH + 10));
+}
+
+#[test]
+fn restore_of_a_large_disjoint_batch_keeps_every_id_and_sorts() {
+    let (cache, root) = dirs();
+    // Interleaved, so the result is not the two inputs end to end.
+    let comment = |id: u64| {
+        let path = format!("f{:02}", id % 37);
+        saved_note(id, &path, (id % 101) as u32 + 1, "b")
+    };
+    let held: Vec<Comment> = (1..=4000).step_by(2).map(comment).collect();
+    let incoming: Vec<Comment> = (2..=4000).step_by(2).map(comment).collect();
+    write_batch(cache.path(), root.path(), &held);
+
+    let mut r = Review::open(cache.path(), root.path()).unwrap();
+    let map = r.restore(&incoming).unwrap();
+    let kept: Vec<_> = incoming.iter().map(|c| (c.id, c.id)).collect();
+    assert_eq!(map, kept);
+    let mut expected = [held, incoming.clone()].concat();
+    expected.sort_by(|a, b| (&a.path, a.lines.0, a.id).cmp(&(&b.path, b.lines.0, b.id)));
+    assert_eq!(r.comments(), expected);
+    let file = batch_file(cache.path());
+    let text = batch_text(root.path(), &expected);
+    assert_eq!(fs::read_to_string(&file).unwrap(), text);
+    assert_eq!(last_id(cache.path()), "4000\n");
+    assert!(r.restore(&incoming).unwrap().is_empty());
+    assert_eq!(fs::read_to_string(&file).unwrap(), text);
+}
+
+#[test]
+fn restore_leaves_an_unreadable_batch_alone() {
+    let (cache, root) = dirs();
+    let mut r = Review::open(cache.path(), root.path()).unwrap();
+    let id = r.add(note("a", 1, "one")).unwrap();
+    let saved = r.comments().to_vec();
+    let file = batch_file(cache.path());
+    fs::write(&file, "{").unwrap();
+    let err = r.restore(&[saved_note(HIGH, "b", 1, "two")]).unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+    assert_eq!(fs::read_to_string(&file).unwrap(), "{");
+    assert_eq!(last_id(cache.path()), format!("{id}\n"));
+    assert_eq!(r.comments(), saved);
+}

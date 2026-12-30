@@ -2,13 +2,14 @@
 
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 use anyhow::{Context, Result, bail};
 
 use super::{
     CommitDiff, CommitInfo, CommitStat, Context as DiffContext, DiffLine, EachBubble, FULL_CONTEXT,
     FileDiff, FileStat, Hunk, Kind, LineKind, NoSuchBranch, OpenOptions, Vcs, WorkingCopy,
-    WorkingStatus, parse_unified, run,
+    WorkingStatus, parse_unified, run, run_fed,
 };
 
 /// Bytes of an untracked file sniffed for a NUL (binary).
@@ -53,6 +54,8 @@ const DIFF_FLAGS: &[&str] = &[
 
 pub struct Git {
     root: PathBuf,
+    /// See [`Git::common_dir`].
+    common: OnceLock<PathBuf>,
 }
 
 impl Git {
@@ -65,11 +68,83 @@ impl Git {
         let root = top
             .canonicalize()
             .with_context(|| format!("cannot open {}", top.display()))?;
-        Ok(Git { root })
+        Ok(Git {
+            root,
+            common: OnceLock::new(),
+        })
     }
 
     fn git(&self, args: &[&str]) -> Result<String> {
         git_in(&self.root, args)
+    }
+
+    /// The git directory all worktrees share, which holds the refs.
+    fn common_dir(&self) -> Result<&Path> {
+        if let Some(dir) = self.common.get() {
+            return Ok(dir);
+        }
+        let out = self.git(&["rev-parse", "--path-format=absolute", "--git-common-dir"])?;
+        let dir = PathBuf::from(out.strip_suffix('\n').unwrap_or(&out));
+        Ok(self.common.get_or_init(|| dir))
+    }
+
+    /// Each of `names` (full ref names) with its object ID, `None` when no
+    /// ref has exactly that name. Only those refs are opened: a `show-ref`
+    /// pattern and `for-each-ref` also read unrelated ones. Pass only
+    /// names that pass [`is_branch_name`].
+    fn lookup_refs(&self, names: &[&str]) -> Result<impl Fn(&str) -> Option<String> + use<>> {
+        // `cat-file` takes any number of names and goes on past a missing
+        // one, but reads each as a revision (`refs/tags/<name>` answers for
+        // `<name>`): its misses are certain, its hits are not.
+        let input: String = names.iter().map(|n| format!("{n}\n")).collect();
+        let args = ["cat-file", "--batch-check=%(objectname)"];
+        let out = run_fed(
+            super::git_program(),
+            git_argv(&self.root, &args),
+            Some(input.as_bytes()),
+        )?;
+        // One line a name, in order: the ID, else `<name> missing`.
+        let hits: Vec<&str> = names
+            .iter()
+            .zip(out.lines())
+            .filter(|(_, l)| l.bytes().all(|b| b.is_ascii_hexdigit()))
+            .map(|(n, _)| *n)
+            .collect();
+        let mut found: Vec<(String, String)> = Vec::new();
+        if !hits.is_empty() {
+            let common = self.common_dir()?;
+            found = self
+                .verify_refs(&hits)
+                .lines()
+                .filter_map(|l| l.split_once(' '))
+                .filter(|(_, name)| {
+                    stored_as(common, name)
+                        || is_packed(common, name)
+                        || (!name.is_ascii()
+                            && self
+                                .git(&["for-each-ref", "--format=%(refname)", "--", name])
+                                .is_ok_and(|out| out.lines().any(|l| l == *name)))
+                })
+                .map(|(id, name)| (name.to_string(), id.to_string()))
+                .collect();
+        }
+        Ok(move |name: &str| {
+            found
+                .iter()
+                .find_map(|(n, id)| (n == name).then(|| id.clone()))
+        })
+    }
+
+    /// `<id> <name>` lines for those of `names` (not empty) that are refs,
+    /// read as ref names only. `show-ref --verify` stops at the first that
+    /// is not one, so then each is asked alone.
+    fn verify_refs(&self, names: &[&str]) -> String {
+        let verify = |names: &[&str]| {
+            let mut args = vec!["show-ref", "--verify", "--"];
+            args.extend_from_slice(names);
+            self.git(&args)
+        };
+        verify(names).unwrap_or_else(|_| names.iter().filter_map(|n| verify(&[n]).ok()).collect())
     }
 
     /// Resolve any revision to one full commit ID, without letting the
@@ -119,9 +194,8 @@ impl Git {
     }
 
     /// The trunk and its commit ID: `origin/HEAD`'s target, else `main`,
-    /// else `master`. `find` looks a ref up in a `show-ref` listing that
-    /// holds `origin/HEAD` (when it exists) and the local `main` and
-    /// `master`.
+    /// else `master`. `find` looks up `origin/HEAD` and the local `main`
+    /// and `master`.
     fn default_trunk(
         &self,
         find: impl Fn(&str) -> Option<String>,
@@ -271,6 +345,71 @@ fn added_hunk(lines: Vec<String>, no_newline: bool) -> Hunk {
     }
 }
 
+/// git's `check-ref-format` rules for `refs/heads/<name>`. Nothing else
+/// may reach `cat-file`, which dies on some revisions (`x@{9}`) and reads
+/// a newline as two names.
+fn is_branch_name(name: &str) -> bool {
+    let banned = |b: u8| b <= b' ' || b == 0x7f || b"~^:?*[\\".contains(&b);
+    !name.ends_with('.')
+        && !name.contains("..")
+        && !name.contains("@{")
+        && !name.bytes().any(banned)
+        && name
+            .split('/')
+            .all(|c| !c.is_empty() && !c.starts_with('.') && !c.ends_with(".lock"))
+}
+
+/// Whether the ref `name` (`refs/<kind>/<rest>`), which git found, is
+/// spelled as its loose file is, when it has one. A file system that
+/// ignores case or Unicode form (macOS) opens the file of `main` for
+/// `MAIN`. Packed and reftable refs compare bytes.
+fn stored_as(common: &Path, name: &str) -> bool {
+    let Some(rest) = name.strip_prefix("refs/") else {
+        return true;
+    };
+    let mut cur = common.join("refs");
+    // No loose ref: nothing to check.
+    if cur.join(rest).symlink_metadata().is_err() {
+        return true;
+    }
+    // Check each path component's exact on-disk spelling so symlinks at
+    // any depth (e.g. `.git/refs/heads` or a nested dir) stay valid while
+    // mismatched case or unreadable symlink parents fail closed.
+    for comp in rest.split('/') {
+        let next = cur.join(comp);
+        let Ok(kind) = next.symlink_metadata().map(|m| m.file_type()) else {
+            return false;
+        };
+        let exact = if kind.is_symlink() {
+            std::fs::read_dir(&cur)
+                .is_ok_and(|mut entries| entries.any(|e| e.is_ok_and(|e| e.file_name() == comp)))
+        } else {
+            match (cur.canonicalize(), next.canonicalize()) {
+                (Ok(parent), Ok(child)) => child
+                    .strip_prefix(parent)
+                    .is_ok_and(|p| p.as_os_str() == comp),
+                _ => false,
+            }
+        };
+        if !exact {
+            return false;
+        }
+        cur = next;
+    }
+    true
+}
+
+/// Whether `packed-refs` lists exactly `name`. A packed ref can have a
+/// loose file spelled otherwise answering to its name; git reads, and
+/// writes, the ref through that file, so its ID still stands.
+fn is_packed(common: &Path, name: &str) -> bool {
+    std::fs::read(common.join("packed-refs")).is_ok_and(|packed| {
+        String::from_utf8_lossy(&packed)
+            .lines()
+            .any(|l| l.split_once(' ').is_some_and(|(_, n)| n == name))
+    })
+}
+
 /// A repo-relative path as a literal pathspec from the top: a file, or
 /// everything under a directory, whatever the cwd and glob characters.
 fn pathspec(path: &str) -> String {
@@ -289,6 +428,11 @@ fn context_flag(context: DiffContext) -> Option<String> {
 }
 
 fn git_in(dir: &Path, args: &[&str]) -> Result<String> {
+    run(super::git_program(), git_argv(dir, args))
+}
+
+/// `args` for git in `dir`, behind the read-only flags and [`CONFIG`].
+fn git_argv<'a>(dir: &'a Path, args: &'a [&'a str]) -> Vec<&'a OsStr> {
     let mut argv: Vec<&OsStr> = vec![
         "--no-optional-locks".as_ref(),
         "--no-lazy-fetch".as_ref(),
@@ -300,7 +444,7 @@ fn git_in(dir: &Path, args: &[&str]) -> Result<String> {
         argv.push(c.as_ref());
     }
     argv.extend(args.iter().map(OsStr::new));
-    run(super::git_program(), argv)
+    argv
 }
 
 impl Vcs for Git {
@@ -441,27 +585,20 @@ impl Vcs for Git {
         trunk: Option<&str>,
         _with_working_copy: bool,
     ) -> Result<String> {
-        // One call lists the branch, the default trunks and origin/HEAD,
-        // as exact refs (show-ref patterns are not globs).
         let tip = format!("refs/heads/{branch}");
-        let listed = self
-            .git(&[
-                "show-ref",
-                &tip,
-                "refs/heads/main",
-                "refs/heads/master",
-                "refs/remotes/origin/HEAD",
-            ])
-            .unwrap_or_default();
-        let find = |name: &str| {
-            listed.lines().find_map(|l| {
-                let (id, r) = l.split_once(' ')?;
-                (r == name).then(|| id.to_string())
-            })
-        };
+        let gone = || NoSuchBranch(branch.to_string());
         // An exact ref, never a revision: `main~1` is not a branch.
+        if !is_branch_name(branch) {
+            return Err(gone().into());
+        }
+        let find = self.lookup_refs(&[
+            "refs/heads/main",
+            "refs/heads/master",
+            "refs/remotes/origin/HEAD",
+            &tip,
+        ])?;
         let Some(tip_id) = find(&tip) else {
-            return Err(NoSuchBranch(branch.to_string()).into());
+            return Err(gone().into());
         };
         let (trunk, trunk_id) = match trunk {
             Some(t) => (

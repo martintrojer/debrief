@@ -898,6 +898,272 @@ fn origin_head_is_trunk_and_its_own_branch_shows_whole_even_ahead() {
     assert_eq!(summaries_of(v.as_ref(), &feat), ["f2", "f1", "second"]);
 }
 
+/// The lookup reads names as revisions; only a whole branch name is one.
+#[test]
+fn only_a_whole_branch_name_is_a_branch() {
+    let (_t, root) = git_branch_repo();
+    let v = vcs::open(&root, vcs::OpenOptions::default()).unwrap();
+    let id = v.log(Some("main"), 1).unwrap()[0].commit[..12].to_string();
+    let described = [format!("nope-g{id}"), format!("nope-1-g{id}")];
+    let names = [
+        // Not there, part of a name, or a pattern.
+        "nope",
+        "feat",
+        "feat/x/y",
+        "mai",
+        "ma*",
+        "ma?n",
+        "m[a]in",
+        "ma\\in",
+        "",
+        // Revision syntax.
+        "main~1",
+        "main^",
+        "main^{commit}",
+        "main:a.txt",
+        "main@{0}",
+        "main..feat/x",
+        // Never a ref name; a newline would be a second name.
+        "a b",
+        "main ",
+        "main\t",
+        "nope\nrefs/heads/main",
+        "main.",
+        "main.lock",
+        ".main",
+        "/main",
+        "main/",
+        "feat//x",
+    ];
+    for name in names
+        .into_iter()
+        .chain(described.iter().map(String::as_str))
+    {
+        let e = v.branch_revset(name, None, false).unwrap_err();
+        assert!(e.is::<vcs::NoSuchBranch>(), "{name:?}: {e:#}");
+    }
+}
+
+/// `cat-file` answers for `<name>` with `refs/tags/<name>`.
+#[test]
+fn a_tag_named_like_a_branch_ref_is_not_a_branch() {
+    let (_t, root) = git_branch_repo();
+    let v = vcs::open(&root, vcs::OpenOptions::default()).unwrap();
+    git(&root, &["update-ref", "refs/tags/refs/heads/ghost", "HEAD"]);
+    let e = v.branch_revset("ghost", None, false).unwrap_err();
+    assert!(e.is::<vcs::NoSuchBranch>(), "{e:#}");
+    // Nor is it the trunk: with no `main`, the whole history.
+    git(&root, &["branch", "-q", "-m", "main", "trunkless"]);
+    git(
+        &root,
+        &["update-ref", "refs/tags/refs/heads/main", "feat/x~1"],
+    );
+    let feat = v.branch_revset("feat/x", None, false).unwrap();
+    assert_eq!(
+        summaries_of(v.as_ref(), &feat),
+        ["f2", "f1", "second", "first"]
+    );
+}
+
+/// macOS opens the loose ref `main` for `MAIN`, and an NFC file name for
+/// its NFD spelling. (Elsewhere these names are simply missing.)
+#[test]
+fn a_differently_spelled_loose_ref_is_not_the_branch() {
+    let (_t, root) = git_branch_repo();
+    git(&root, &["update-ref", "refs/heads/\u{e9}", "feat/x"]);
+    let linked = root.join("linked");
+    git(
+        &root,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "--detach",
+            linked.to_str().unwrap(),
+        ],
+    );
+    for dir in [&root, &linked] {
+        let v = vcs::open(dir, vcs::OpenOptions::default()).unwrap();
+        for name in ["MAIN", "Main", "feat/X", "FEAT/x", "e\u{301}"] {
+            let e = v.branch_revset(name, None, false).unwrap_err();
+            assert!(e.is::<vcs::NoSuchBranch>(), "{name:?}: {e:#}");
+        }
+        assert!(v.branch_revset("feat/x", None, false).is_ok());
+    }
+    // A loose `Main` is not the trunk `main`.
+    // In two steps: macOS refuses a case-only rename.
+    git(&root, &["branch", "-q", "-m", "main", "other"]);
+    git(&root, &["branch", "-q", "-m", "other", "Main"]);
+    let v = vcs::open(&root, vcs::OpenOptions::default()).unwrap();
+    let feat = v.branch_revset("feat/x", None, false).unwrap();
+    assert_eq!(
+        summaries_of(v.as_ref(), &feat),
+        ["f2", "f1", "second", "first"]
+    );
+    assert!(v.branch_revset("Main", None, false).is_ok());
+    assert!(v.branch_revset("main", None, false).is_err());
+}
+
+/// On macOS git reads and writes a packed `main` through the loose file
+/// of `Main`, and a packed `feat/x` through `Feat/x` once `Feat/` exists:
+/// each is still a branch, listed as git reads it. (Elsewhere the two are
+/// simply distinct.)
+#[test]
+fn a_packed_branch_behind_a_loose_case_twin_is_still_the_branch() {
+    let (_t, root) = git_branch_repo();
+    git(&root, &["checkout", "-q", "--detach"]);
+    git(&root, &["pack-refs", "--all", "--prune"]);
+    git(&root, &["update-ref", "refs/heads/Main", "feat/x~1"]);
+    let v = vcs::open(&root, vcs::OpenOptions::default()).unwrap();
+    let listed = |name: &str| {
+        let revset = v.branch_revset(name, None, false).unwrap();
+        summaries_of(v.as_ref(), &revset)
+    };
+    let read = |revs: &str| -> Vec<String> {
+        let out = git(&root, &["log", "--format=%s", revs, "--"]);
+        out.lines().map(str::to_string).collect()
+    };
+    assert_eq!(listed("main"), read("main"));
+    // On a case-insensitive fs `Main` aliases trunk `main` (same commit, so
+    // whole history); on a case-sensitive fs `Main` is a distinct branch ahead
+    // of trunk `main`.
+    let main_alias = git(&root, &["rev-parse", "refs/heads/main"])
+        == git(&root, &["rev-parse", "refs/heads/Main"]);
+    assert_eq!(
+        listed("Main"),
+        if main_alias {
+            read("Main")
+        } else {
+            read("main..Main")
+        }
+    );
+    // `main` is the trunk: not the whole history.
+    assert_eq!(listed("feat/x"), read("main..feat/x"));
+    assert!(v.branch_revset("MAIN", None, false).is_err());
+    // New commits land in the other spelling's file, and are listed.
+    git(&root, &["checkout", "-q", "main"]);
+    std::fs::write(root.join("a.txt"), "3\n").unwrap();
+    commit(&root, "third");
+    assert_eq!(listed("main")[0], "third");
+    git(&root, &["branch", "-q", "Feat/y"]);
+    git(&root, &["checkout", "-q", "feat/x"]);
+    std::fs::write(root.join("f.txt"), "3\n").unwrap();
+    commit(&root, "f3");
+    assert_eq!(listed("feat/x")[0], "f3");
+}
+
+/// A symlink ref's name is checked too. (Elsewhere than macOS the other
+/// spellings are simply missing.)
+#[cfg(unix)]
+#[test]
+fn a_differently_spelled_symlink_ref_is_not_the_branch() {
+    let (_t, root) = git_branch_repo();
+    for name in ["Alias", "dir/Alias"] {
+        git(
+            &root,
+            &[
+                "-c",
+                "core.preferSymlinkRefs=true",
+                "symbolic-ref",
+                &format!("refs/heads/{name}"),
+                "refs/heads/feat/x",
+            ],
+        );
+        let file = root.join(".git/refs/heads").join(name);
+        assert!(file.symlink_metadata().unwrap().is_symlink(), "{name}");
+    }
+    let v = vcs::open(&root, vcs::OpenOptions::default()).unwrap();
+    for name in ["Alias", "dir/Alias"] {
+        let revset = v.branch_revset(name, None, false).unwrap();
+        assert_eq!(summaries_of(v.as_ref(), &revset), ["f2", "f1"], "{name:?}");
+    }
+    for name in ["ALIAS", "alias", "dir/ALIAS", "DIR/Alias"] {
+        let e = v.branch_revset(name, None, false).unwrap_err();
+        assert!(e.is::<vcs::NoSuchBranch>(), "{name:?}: {e:#}");
+    }
+}
+
+#[test]
+fn unusual_branch_names_are_still_branches() {
+    let (_t, root) = git_branch_repo();
+    let id = git(&root, &["rev-parse", "main~1"]);
+    let described = format!("v-1-g{}", &id[..12]);
+    let names = [
+        "--foo",
+        "@",
+        "a@b",
+        "{a}",
+        "a]",
+        "a.b",
+        "lock.x",
+        "\u{e9}t\u{e9}",
+        "a\u{a0}b",
+        &described,
+    ];
+    for name in names {
+        git(
+            &root,
+            &["update-ref", &format!("refs/heads/{name}"), "feat/x"],
+        );
+    }
+    let v = vcs::open(&root, vcs::OpenOptions::default()).unwrap();
+    for name in names {
+        let revset = v.branch_revset(name, None, false).unwrap();
+        assert_eq!(summaries_of(v.as_ref(), &revset), ["f2", "f1"], "{name:?}");
+    }
+    // Longer than a pipe's buffer: an answer, not a hang.
+    let long = "a".repeat(1 << 20);
+    let e = v.branch_revset(&long, None, false).unwrap_err();
+    assert!(e.is::<vcs::NoSuchBranch>());
+}
+
+#[test]
+fn an_unusable_origin_head_leaves_main_the_trunk() {
+    let (_t, root) = git_branch_repo();
+    let v = vcs::open(&root, vcs::OpenOptions::default()).unwrap();
+    // Dangling.
+    git(
+        &root,
+        &[
+            "symbolic-ref",
+            "refs/remotes/origin/HEAD",
+            "refs/remotes/origin/gone",
+        ],
+    );
+    let feat = v.branch_revset("feat/x", None, false).unwrap();
+    assert_eq!(summaries_of(v.as_ref(), &feat), ["f2", "f1"]);
+    // Not symbolic: its commit is not a trunk.
+    git(
+        &root,
+        &["symbolic-ref", "--delete", "refs/remotes/origin/HEAD"],
+    );
+    git(&root, &["update-ref", "refs/remotes/origin/HEAD", "main~1"]);
+    let feat = v.branch_revset("feat/x", None, false).unwrap();
+    assert_eq!(summaries_of(v.as_ref(), &feat), ["f2", "f1"]);
+}
+
+#[test]
+fn packed_refs_and_a_detached_head_list_the_same() {
+    let (_t, root) = git_branch_repo();
+    git(&root, &["update-ref", "refs/remotes/origin/main", "main~1"]);
+    git(
+        &root,
+        &[
+            "symbolic-ref",
+            "refs/remotes/origin/HEAD",
+            "refs/remotes/origin/main",
+        ],
+    );
+    git(&root, &["pack-refs", "--all", "--prune"]);
+    git(&root, &["checkout", "-q", "--detach", "HEAD"]);
+    let v = vcs::open(&root, vcs::OpenOptions::default()).unwrap();
+    let feat = v.branch_revset("feat/x", None, false).unwrap();
+    assert_eq!(summaries_of(v.as_ref(), &feat), ["f2", "f1", "second"]);
+    let main = v.branch_revset("main", None, false).unwrap();
+    assert_eq!(summaries_of(v.as_ref(), &main), ["second", "first"]);
+    assert!(v.branch_revset("feat", None, false).is_err());
+}
+
 #[test]
 fn option_like_branch_names_stay_names() {
     let (_t, root) = git_branch_repo();

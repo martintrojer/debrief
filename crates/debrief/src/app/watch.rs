@@ -300,7 +300,7 @@ pub fn tree_watcher(root: &Path, emit: impl Fn() + Send + 'static) -> Result<Rep
     let mut dirs = vec![(filter.root.clone(), RecursiveMode::Recursive)];
     // Ignore files outside the root: watch their dirs (editors replace
     // files by rename). A dir that doesn't exist yet is skipped.
-    for g in &filter.global {
+    for g in &filter.global_watch {
         let Some(d) = g.parent() else { continue };
         if d.starts_with(&filter.root) || !d.is_dir() || dirs.iter().any(|(x, _)| x == d) {
             continue;
@@ -315,9 +315,10 @@ pub struct TreeFilter {
     root: PathBuf,
     git_dir: PathBuf,
     index: PathBuf,
-    /// `info/exclude` and `core.excludesFile` as named, and the targets
-    /// when they are symlinks: rooted at `root`.
+    /// `core.excludesFile` and `info/exclude` as named, parsed once each.
     global: Vec<PathBuf>,
+    /// `global` plus their symlink targets, watched for edits.
+    global_watch: Vec<PathBuf>,
     rules: Rules,
     /// Tracked files and every directory holding one (absolute); `None`
     /// until `git ls-files` first succeeds.
@@ -354,12 +355,14 @@ impl TreeFilter {
         // Later patterns win. Git gives info/exclude priority over core.excludesFile.
         sources.push(git_path(&root, "info/exclude")?);
         let mut global = Vec::new();
+        let mut global_watch = Vec::new();
         for s in sources {
             let named = canon_parent(&s);
             let target = canon(&s);
             global.push(named.clone());
+            global_watch.push(named.clone());
             if target != named {
-                global.push(target);
+                global_watch.push(target);
             }
         }
         let mut f = TreeFilter {
@@ -370,6 +373,7 @@ impl TreeFilter {
             git_dir,
             index,
             global,
+            global_watch,
         };
         f.refresh_tracked();
         f.load_nested();
@@ -443,7 +447,7 @@ impl TreeFilter {
         } else {
             canon_parent(path)
         };
-        if self.global.contains(path) {
+        if self.global_watch.contains(path) {
             // New rules may hide or reveal untracked files: refresh too.
             self.rebuild_rules();
             return true;

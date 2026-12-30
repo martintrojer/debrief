@@ -24,7 +24,8 @@ use crate::vcs::{
     CommitDiff, CommitInfo, Context, FileDiff, Kind, LineKind, OpenOptions, WorkingCopy,
 };
 
-use super::file_tree::Entry as FileEntry;
+use super::cached::{Cached, Tracked};
+use super::file_tree::{Entry as FileEntry, Listing};
 use super::highlight::{self, Batch, Coloured, DiffSpans, Spans};
 use super::motion::{Cell, Cursor};
 use super::search::Search;
@@ -296,11 +297,13 @@ pub struct CommitView {
     /// (see [`App::files_skip`]).
     pub(super) files_top: Option<FilesTop>,
     /// The file list's entries, every directory expanded.
-    pub(super) entries: Vec<FileEntry>,
+    pub(super) entries: Tracked<Vec<FileEntry>>,
     /// The diff's file order: the files of `entries`, top to bottom.
     pub(super) order: Vec<usize>,
     /// The collapsed directories' paths.
-    pub(super) collapsed: BTreeSet<String>,
+    pub(super) collapsed: Tracked<BTreeSet<String>>,
+    /// What `entries` and `collapsed` give (see [`CommitView::listing`]).
+    pub(super) listing: Cached<(u64, u64), Arc<Listing>>,
     /// A picked comment to put the cursor on once the diff loads.
     pub(super) goto_comment: Option<debrief_review::Comment>,
     /// The working copy: git's uncommitted changes or jj's `@`.
@@ -376,9 +379,10 @@ impl CommitView {
             side_sel: 0,
             files_top: None,
             tree: true,
-            entries: Vec::new(),
+            entries: Default::default(),
             order: Vec::new(),
-            collapsed: BTreeSet::new(),
+            collapsed: Default::default(),
+            listing: Default::default(),
             goto_comment: None,
             working: false,
             base: None,

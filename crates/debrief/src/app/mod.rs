@@ -3,6 +3,7 @@
 //! `keys`, its rows in `help::BINDINGS` and one draw call in `ui`.
 
 pub mod branch;
+mod cached;
 mod clue;
 pub mod comment;
 pub mod commit;
@@ -280,13 +281,16 @@ pub struct Fold {
 pub struct App {
     vcs: Box<dyn Vcs>,
     opts: StartOptions,
-    seen: Seen,
+    /// The seen state, stamped for what is derived from it.
+    seen: cached::Tracked<Seen>,
     /// The spine, open folds and loaded fold contents (`fold`).
     folds: fold::Folds,
     /// The log rows shown: `all_rows` narrowed by the filter.
     rows: Vec<Row>,
     /// Every loaded log row: the spine with open folds spliced in.
-    all_rows: Vec<Row>,
+    all_rows: cached::Tracked<Vec<Row>>,
+    /// [`App::log_fit`] of `all_rows`.
+    log_fit: cached::Cached<u64, u16>,
     /// The log's `/` search and `f` filter.
     log_search: log_search::LogSearch,
     /// The `F` prompt's text while it is open.
@@ -470,10 +474,11 @@ impl App {
         let mut app = App {
             vcs,
             opts,
-            seen,
+            seen: cached::Tracked::new(seen),
             folds: fold::Folds::default(),
             rows: Vec::new(),
-            all_rows: Vec::new(),
+            all_rows: Default::default(),
+            log_fit: Default::default(),
             log_search: log_search::LogSearch::default(),
             path_edit: None,
             hidden_open: None,

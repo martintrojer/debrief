@@ -182,7 +182,7 @@ pub(super) fn draw_commits(frame: &mut Frame, app: &App, area: Rect) {
 pub(super) fn draw(frame: &mut Frame, app: &App, area: Rect) {
     let pal = &app.theme().palette;
     let inner = bordered(frame, app, area);
-    let (Some(diff), Some(list)) = (app.commit_diff(), app.file_list()) else {
+    let (Some(diff), Some(list)) = (app.commit_diff(), app.list_view()) else {
         return;
     };
     let focused = app.focus() == Focus::Files;

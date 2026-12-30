@@ -5,6 +5,7 @@
 //! Files are never compressed. Flat mode lists the paths in git's order.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, OnceLock};
 
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
@@ -235,15 +236,58 @@ pub struct FileList<'a> {
 impl FileList<'_> {
     /// The entry of visible row `row`.
     pub fn entry(&self, row: usize) -> Option<&Entry> {
-        self.entries.get(*self.visible.rows.get(row)?)
+        entry_at(self.entries, &self.visible, row)
     }
 
     pub fn is_collapsed(&self, e: &Entry) -> bool {
-        e.is_dir() && self.collapsed.contains(&e.path)
+        is_collapsed(self.collapsed, e)
     }
 }
 
+/// [`FileList`] sharing the cached visible rows instead of owning a copy:
+/// what the app itself reads, several times a frame.
+pub(crate) struct ListView<'a> {
+    pub(crate) entries: &'a [Entry],
+    pub(crate) visible: Arc<Visible>,
+    collapsed: &'a BTreeSet<String>,
+    pub(crate) selected: usize,
+    pub(crate) current: Option<usize>,
+}
+
+impl ListView<'_> {
+    /// As [`FileList::entry`].
+    pub(crate) fn entry(&self, row: usize) -> Option<&Entry> {
+        entry_at(self.entries, &self.visible, row)
+    }
+
+    /// As [`FileList::is_collapsed`].
+    pub(crate) fn is_collapsed(&self, e: &Entry) -> bool {
+        is_collapsed(self.collapsed, e)
+    }
+}
+
+fn entry_at<'a>(entries: &'a [Entry], visible: &Visible, row: usize) -> Option<&'a Entry> {
+    entries.get(*visible.rows.get(row)?)
+}
+
+fn is_collapsed(collapsed: &BTreeSet<String>, e: &Entry) -> bool {
+    e.is_dir() && collapsed.contains(&e.path)
+}
+
+/// What the list's entries and collapsed directories give, computed once
+/// for them: every frame asks several times.
+#[derive(Debug)]
+pub(super) struct Listing {
+    pub(super) visible: Arc<Visible>,
+    /// The sidebar's auto fit of the visible rows, `None` without rows.
+    /// Measured when first asked (a fixed width never is).
+    pub(super) fit: OnceLock<Option<u16>>,
+    /// The entry of each diff file.
+    of_file: OnceLock<Vec<Option<usize>>>,
+}
+
 use super::App;
+use super::cached::Tracked;
 use super::commit::{CommitView, FilesTop, file_counts, file_path};
 use crate::vcs::CommitDiff;
 
@@ -277,18 +321,44 @@ impl CommitView {
     /// Build the file list of `diff` in the view's mode, and the diff's
     /// file order from it.
     pub(super) fn build_entries(&mut self, diff: &CommitDiff) {
-        self.entries = diff_entries(diff, self.tree);
+        *self.entries = diff_entries(diff, self.tree);
         self.order = file_order(&self.entries);
         self.side_sel = self.side_sel.min(self.entries.len().saturating_sub(1));
     }
 
-    pub(super) fn file_visible(&self) -> Visible {
-        visible(&self.entries, &self.collapsed)
+    pub(super) fn listing(&self) -> Arc<Listing> {
+        let stamps = (
+            Tracked::stamp(&self.entries),
+            Tracked::stamp(&self.collapsed),
+        );
+        self.listing.get(stamps, || {
+            Arc::new(Listing {
+                visible: Arc::new(visible(&self.entries, &self.collapsed)),
+                fit: OnceLock::new(),
+                of_file: OnceLock::new(),
+            })
+        })
+    }
+
+    pub(super) fn file_visible(&self) -> Arc<Visible> {
+        self.listing().visible.clone()
     }
 
     /// The entry of diff file `file`.
     pub(super) fn entry_of(&self, file: usize) -> Option<usize> {
-        self.entries.iter().position(|e| e.file == Some(file))
+        let listing = self.listing();
+        let of_file = listing.of_file.get_or_init(|| {
+            let mut of_file = vec![None; self.entries.len()];
+            for (i, e) in self.entries.iter().enumerate() {
+                // A file index is below the file count, so below the
+                // entry count.
+                if let Some(f) = e.file {
+                    of_file[f] = Some(i);
+                }
+            }
+            of_file
+        });
+        of_file.get(file).copied().flatten()
     }
 
     /// The first file at or under entry `e` (a directory's first file).
@@ -354,6 +424,18 @@ impl CommitView {
 impl App {
     /// The open commit's file list, as drawn.
     pub fn file_list(&self) -> Option<FileList<'_>> {
+        let l = self.list_view()?;
+        Some(FileList {
+            entries: l.entries,
+            visible: Visible::clone(&l.visible),
+            collapsed: l.collapsed,
+            selected: l.selected,
+            current: l.current,
+        })
+    }
+
+    /// [`App::file_list`] without the copy.
+    pub(crate) fn list_view(&self) -> Option<ListView<'_>> {
         let v = self.commit.as_ref()?;
         v.diff.as_ref()?;
         let visible = v.file_visible();
@@ -362,7 +444,7 @@ impl App {
             .file_at(v.cur.row)
             .and_then(|f| v.entry_of(f))
             .and_then(|e| visible.rep.get(e).copied());
-        Some(FileList {
+        Some(ListView {
             entries: &v.entries,
             visible,
             collapsed: &v.collapsed,
@@ -453,7 +535,7 @@ impl App {
         let Some(v) = &mut self.commit else { return };
         let vis = v.file_visible();
         let sel = v.shown_sel(&vis);
-        v.collapsed = if collapse {
+        *v.collapsed = if collapse {
             v.entries
                 .iter()
                 .filter(|e| e.is_dir())
@@ -487,7 +569,7 @@ impl App {
 }
 
 impl App {
-    fn files_follow(&self, l: &FileList) -> super::commit::FilesFollow {
+    fn files_follow(&self, l: &ListView) -> super::commit::FilesFollow {
         if self.focus == super::Focus::Files {
             (true, Some(l.selected))
         } else {
@@ -502,7 +584,7 @@ impl App {
     /// as it was (even with the selection off screen) until what the view
     /// follows changes, a key moves in the list, or the height changes.
     pub fn files_skip(&self, h: usize) -> usize {
-        let Some(l) = self.file_list() else { return 0 };
+        let Some(l) = self.list_view() else { return 0 };
         let follow = self.files_follow(&l);
         let max = l.visible.rows.len().saturating_sub(h);
         let top = match self.commit.as_ref().and_then(|v| v.files_top) {
@@ -521,7 +603,7 @@ impl App {
     /// Leave the first row of the file list, `h` rows tall, at `top`
     /// until what it follows changes (see [`App::files_skip`]).
     pub(super) fn files_pin(&mut self, top: usize, h: usize) {
-        let Some(l) = self.file_list() else { return };
+        let Some(l) = self.list_view() else { return };
         let follow = Some(self.files_follow(&l));
         if let Some(v) = &mut self.commit {
             v.files_top = Some(FilesTop { top, h, follow });
@@ -536,7 +618,7 @@ impl App {
             return;
         };
         let h = inner.height as usize;
-        let Some(l) = self.file_list() else { return };
+        let Some(l) = self.list_view() else { return };
         let follow = Some(self.files_follow(&l));
         let top = self.files_skip(h);
         if let Some(v) = &mut self.commit
@@ -562,7 +644,7 @@ impl App {
     /// Scroll the file list's view, `h` rows tall, `delta` rows (down
     /// when positive); the selection and the diff stay.
     pub(super) fn files_wheel(&mut self, delta: isize, h: usize) {
-        let Some(len) = self.file_list().map(|l| l.visible.rows.len()) else {
+        let Some(len) = self.list_view().map(|l| l.visible.rows.len()) else {
             return;
         };
         let top = self
@@ -585,6 +667,16 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Public types keep the auto traits they had before the caches.
+    #[test]
+    fn the_file_list_and_the_commit_view_stay_thread_and_unwind_safe() {
+        fn assert_sync<T: Send + Sync + std::panic::UnwindSafe + std::panic::RefUnwindSafe>() {}
+        fn assert_send<T: Send + std::panic::UnwindSafe>() {}
+        assert_sync::<FileList<'static>>();
+        assert_sync::<Listing>();
+        assert_send::<CommitView>();
+    }
 
     fn show(entries: &[Entry]) -> Vec<String> {
         entries

@@ -957,6 +957,69 @@ fn a_closed_fold_with_an_updated_commit_shows_updated_unless_one_is_new() {
     assert_eq!(marker(&mut app), '◐');
 }
 
+// The closed marker and the log's fit are kept between frames: each change
+// below is made without the rebuild an open or a close does.
+
+#[test]
+fn a_closed_folds_marker_follows_marks_and_the_watermark_made_while_closed() {
+    let f = fixture();
+    seen_before(&f.cache, &f.root, &spine(&f.root));
+    let mut app = f.app();
+    app.fold_open(0);
+    app.fold_close(0);
+    assert_eq!(app.row_status(0), Status::New, "x1 y1 z1 new");
+    keys(&mut app, "m");
+    assert_eq!(app.row_status(0), Status::Seen, "marked with the merge");
+    app.set_watermark(1);
+    assert_eq!(app.row_status(0), Status::New);
+    app.mark_row(0);
+    assert_eq!(app.rows()[0].status, Status::Seen);
+    assert_eq!(app.row_status(0), Status::New, "the bubble is unseen again");
+}
+
+#[test]
+fn a_closed_folds_marker_follows_a_page_that_lands_after_it_closed() {
+    let f = fixture();
+    seen_before(&f.cache, &f.root, &spine(&f.root));
+    let mut opts = f.opts();
+    opts.limit = 2;
+    let mut app = f.app_with(opts);
+    open_fold(&mut app, "Merge n");
+    keys(&mut app, "m");
+    let rx = with_sender(&mut app, false);
+    let more = row(&app, "… more");
+    app.fold_open(more);
+    let at = row(&app, "Merge n");
+    app.fold_close(at);
+    assert_eq!(app.row_status(at), Status::Seen, "the loaded page is seen");
+    assert_eq!(settle_events(&mut app, &rx, 1), ["FoldPage"]);
+    assert_eq!(app.row_status(at), Status::New, "n1 landed unseen");
+}
+
+#[test]
+fn the_logs_fit_follows_a_fold_opening_and_closing() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    let long = "a side commit whose summary is much longer than any on the spine";
+    let commits: Vec<_> = vec![
+        ("base", vec![], vec![w("a", "a\n")]),
+        (long, vec![1], vec![w("b", "b\n")]),
+        ("m1", vec![1], vec![w("c", "c\n")]),
+        ("Merge side", vec![3, 2], vec![w("b", "b\n")]),
+    ];
+    graph_repo(&root, &commits);
+    let mut app = open(&root, StartOptions::new(tmp.path().join("cache")));
+    let closed = app.log_fit();
+    app.fold_open(0);
+    let opened = app.log_fit();
+    assert!(
+        opened > closed + 30,
+        "the side row is measured: {closed} {opened}"
+    );
+    app.fold_close(0);
+    assert_eq!(app.log_fit(), closed);
+}
+
 #[test]
 fn the_commit_list_draws_the_fold_marker_and_glyphs() {
     let f = fixture();

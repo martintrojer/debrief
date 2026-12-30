@@ -434,7 +434,7 @@ impl App {
             None => self.config.view.files == super::config::FilesLayout::Tree,
         };
         let Some(v) = &mut self.commit else { return };
-        v.collapsed = view.collapsed.iter().cloned().collect();
+        *v.collapsed = view.collapsed.iter().cloned().collect();
         let side = match &view.anchor {
             Some(session::Anchor::Line { side, .. }) => Some(*side),
             _ => None,

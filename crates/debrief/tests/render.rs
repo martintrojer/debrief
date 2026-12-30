@@ -764,3 +764,82 @@ fn painted_review_markers_match_a_full_scan() {
         }
     }
 }
+
+#[test]
+fn minified_cjk_tabs_and_lazy_motions_across_unified_wrap_and_split() {
+    let minified = format!("HEAD_{}_TAIL", "function a(b,c){return b+c;}".repeat(3600));
+    assert!(minified.len() > 100_000);
+    let files = vec![file(
+        Some("mix.txt"),
+        Some("mix.txt"),
+        vec![
+            line(LineKind::Removed, 1, "\tab日cd e\u{0301}x\r"),
+            line(LineKind::Added, 1, &minified),
+            line(LineKind::Context, 2, "   "),
+            line(LineKind::Context, 3, "foo_bar baz+1"),
+        ],
+    )];
+    let (_tmp, mut app) = open_with(files, false);
+
+    // Unified render + horizontal scroll into the 100KB minified line.
+    let min_row = diff_row(&app, &minified);
+    goto(&mut app, min_row);
+    let buf = draw(&mut app, 100, 14);
+    assert!(text(&buf, row_of(&buf, "HEAD_")).contains("HEAD_function"));
+    keys(&mut app, "$");
+    assert_eq!(app.commit_cursor().col, minified.len() - 1);
+    let buf = draw(&mut app, 100, 14);
+    assert!(text(&buf, row_of(&buf, "_TAIL")).ends_with("_TAIL"));
+    keys(&mut app, "0");
+    assert_eq!(app.commit_cursor().col, 0);
+
+    // Word and paragraph motions over lazy cells (blank row + word/punct classes).
+    let tab_row = diff_row(&app, "\tab日cd e\u{0301}x\r");
+    goto(&mut app, tab_row);
+    keys(&mut app, "l");
+    assert_eq!(app.commit_cursor().col, 4, "step past tab stop");
+    keys(&mut app, "ll");
+    assert_eq!(app.commit_cursor().col, 6, "land on CJK char");
+    keys(&mut app, "l");
+    assert_eq!(app.commit_cursor().col, 8, "step past 2-col CJK char");
+    keys(&mut app, "}");
+    assert_eq!(
+        app.commit_rows()[app.commit_cursor().row].text,
+        "   ",
+        "paragraph forward lands on whitespace-only row"
+    );
+    keys(&mut app, "jw");
+    assert_eq!(app.commit_cursor().col, 8, "word forward onto baz");
+    keys(&mut app, "e");
+    assert_eq!(app.commit_cursor().col, 10, "word end at z");
+    keys(&mut app, "b");
+    assert_eq!(app.commit_cursor().col, 8, "word back to b");
+
+    // Wrap mode on the 100KB minified line.
+    keys(&mut app, " w");
+    assert!(app.commit_wraps());
+    goto(&mut app, min_row);
+    let buf = draw(&mut app, 80, 14);
+    assert!(text(&buf, row_of(&buf, "HEAD_")).contains("HEAD_"));
+    keys(&mut app, " w");
+    assert!(!app.commit_wraps());
+
+    // Split mode toggle + Tab side switch + motions on both sides.
+    let buf_wide = draw(&mut app, 180, 14);
+    assert!(buf_wide.area.width == 180);
+    keys(&mut app, "t");
+    assert!(app.commit_split());
+    let buf = draw(&mut app, 180, 14);
+    let y = row_of(&buf, "HEAD_");
+    assert!(text(&buf, y).contains("ab日 cd"));
+    assert!(text(&buf, y).contains("HEAD_"));
+    app.key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+    keys(&mut app, "$");
+    assert_eq!(
+        app.commit_cursor().col,
+        12,
+        "end of left side tab+CJK+combining line"
+    );
+    keys(&mut app, "t");
+    assert!(!app.commit_split());
+}

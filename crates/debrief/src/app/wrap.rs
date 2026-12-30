@@ -13,6 +13,7 @@
 
 use super::App;
 use super::commit::CommitView;
+use super::display;
 use super::motion::Cell;
 
 /// The start column of each screen line `cells` wraps into at `w` text
@@ -33,6 +34,7 @@ pub(super) fn breaks(cells: &[Cell], w: usize) -> Vec<usize> {
 }
 
 /// How many screen lines [`breaks`] gives.
+#[cfg(test)]
 fn height(cells: &[Cell], w: usize) -> usize {
     match cells.last() {
         Some(c) if c.col + c.width > w.max(1) => breaks(cells, w).len(),
@@ -74,9 +76,9 @@ impl CommitView {
         if self.wrapping() {
             self.lines.reserve(self.rows.len() + 1);
             let mut at = 0;
-            for r in 0..self.rows.len() {
+            for r in &self.rows {
                 self.lines.push(at);
-                at += height(self.cells(r), w);
+                at += display::wrap_height(&r.text, w);
             }
             self.lines.push(at);
             self.lines_w = Some(w);
@@ -119,11 +121,21 @@ impl CommitView {
     /// The start column of each screen line of `row`: [`breaks`] when
     /// wrapping, else one line.
     pub fn segments(&self, row: usize) -> Vec<usize> {
-        if self.wrapping() {
-            breaks(self.cells(row), self.text_w)
-        } else {
-            vec![0]
+        if !self.wrapping() {
+            return vec![0];
         }
+        let Some(r) = self.rows.get(row) else {
+            return vec![0];
+        };
+        let w = self.text_w.max(1);
+        let body = r.text.strip_suffix('\r').unwrap_or(&r.text);
+        if display::is_printable_ascii(body.as_bytes()) {
+            if body.is_empty() {
+                return vec![0];
+            }
+            return (0..body.len()).step_by(w).collect();
+        }
+        breaks(self.cells(row), w)
     }
 
     /// The screen line the cursor is on.
@@ -415,6 +427,38 @@ mod tests {
         ] {
             let c = row_cells(s);
             assert_eq!(height(&c, w), breaks(&c, w).len(), "{s:?} at {w}");
+            assert_eq!(
+                display::wrap_height(s, w),
+                breaks(&c, w).len(),
+                "wrap_height({s:?}, {w})"
+            );
+        }
+    }
+
+    #[test]
+    fn wrap_height_matches_breaks_across_edge_cases() {
+        let cases = [
+            "",
+            "\r",
+            "abcdefg",
+            "abcdefg\r",
+            "\tx",
+            "ab\tcd\tef",
+            "a\r\nb\x1bc",
+            "ab日cd",
+            "日日日",
+            "e\u{0301}a\u{200b}b",
+            "👨‍👩‍👧‍👦🇺🇸1\u{fe0f}\u{20e3}",
+        ];
+        for s in cases {
+            let c = row_cells(s);
+            for w in 0..=10 {
+                assert_eq!(
+                    display::wrap_height(s, w),
+                    breaks(&c, w).len(),
+                    "wrap_height({s:?}, {w})"
+                );
+            }
         }
     }
 }

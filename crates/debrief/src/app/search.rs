@@ -163,7 +163,18 @@ impl<'a> SearchRow<'a> {
             _ => (&v.rows, &v.cells),
         };
         let text = rows.get(row).map_or("", |r| r.text.as_str());
-        let cells = cells.get(row).map_or(&[][..], Vec::as_slice);
+        let cells = if row < rows.len() {
+            let cache = cells.get_or_init(|| {
+                (0..rows.len())
+                    .map(|_| std::cell::OnceCell::new())
+                    .collect()
+            });
+            cache[row]
+                .get_or_init(|| super::motion::row_cells(text))
+                .as_slice()
+        } else {
+            &[]
+        };
         let body = text.strip_suffix('\r').unwrap_or(text);
         let layout = (cells.len() != body.len()).then(|| display::cells(text));
         Self { cells, layout }

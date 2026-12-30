@@ -3,6 +3,8 @@
 //! scroll.rs). The view follows the cursor both ways: rows scroll
 //! vertically, columns horizontally (unless rows wrap; see `wrap.rs`).
 
+use std::cell::OnceCell;
+
 use super::commit::{CommitView, RowKind};
 use super::display::{self, Glyph};
 use crate::vcs::LineKind;
@@ -40,6 +42,27 @@ pub(super) struct Pos {
 /// Grapheme cells of `text`, laid out by [`display::cells`] (tabs to the
 /// next stop, a trailing `\r` hidden, zero-width graphemes skipped).
 pub(super) fn row_cells(text: &str) -> Vec<Cell> {
+    let body = text.strip_suffix('\r').unwrap_or(text);
+    if display::is_printable_ascii(body.as_bytes()) {
+        return body
+            .bytes()
+            .enumerate()
+            .map(|(col, b)| {
+                let class = if b == b' ' {
+                    Class::Blank
+                } else if b.is_ascii_alphanumeric() || b == b'_' {
+                    Class::Word
+                } else {
+                    Class::Punct
+                };
+                Cell {
+                    col,
+                    width: 1,
+                    class,
+                }
+            })
+            .collect();
+    }
     display::cells(text)
         .into_iter()
         .map(|c| {
@@ -76,14 +99,19 @@ impl CommitView {
     }
 
     pub(super) fn cells(&self, row: usize) -> &[Cell] {
-        self.cells.get(row).map_or(&[], Vec::as_slice)
+        let Some(r) = self.rows.get(row) else {
+            return &[];
+        };
+        let cache = self
+            .cells
+            .get_or_init(|| (0..self.rows.len()).map(|_| OnceCell::new()).collect());
+        cache[row].get_or_init(|| row_cells(&r.text))
     }
 
     fn cell_index(&self, row: usize, col: usize) -> usize {
         self.cells(row)
-            .iter()
-            .rposition(|c| c.col <= col)
-            .unwrap_or(0)
+            .partition_point(|c| c.col <= col)
+            .saturating_sub(1)
     }
 
     /// Vertical move to `row`, keeping the desired column.
@@ -131,11 +159,13 @@ impl CommitView {
     /// Put the cursor column on the grapheme under `want_col`.
     pub(super) fn clamp_cursor(&mut self) {
         self.cur.row = self.cur.row.min(self.last_row());
+        if self.want_col == 0 {
+            self.cur.col = 0;
+            return;
+        }
         let cells = self.cells(self.cur.row);
-        self.cur.col = match cells.iter().rposition(|c| c.col <= self.want_col) {
-            Some(i) => cells[i].col,
-            None => 0,
-        };
+        let idx = cells.partition_point(|c| c.col <= self.want_col);
+        self.cur.col = idx.checked_sub(1).map_or(0, |i| cells[i].col);
     }
 
     pub(super) fn repeat(&mut self, n: usize, f: fn(&Self, Pos) -> Pos) {
@@ -268,8 +298,10 @@ impl CommitView {
     }
 
     fn blank_row(&self, row: usize) -> bool {
-        let filler = self.rows.get(row).map(|r| r.kind) == Some(RowKind::Filler);
-        !filler && self.cells(row).iter().all(|c| c.class == Class::Blank)
+        let Some(r) = self.rows.get(row) else {
+            return true;
+        };
+        r.kind != RowKind::Filler && display::is_blank(&r.text)
     }
 
     /// `}`: the next blank row after the current paragraph (or the last row).
@@ -535,10 +567,17 @@ impl CommitView {
             return;
         }
         let w = self.text_w.max(1);
-        let cell_w = self
-            .cells(self.cur.row)
-            .get(self.cell_index(self.cur.row, self.cur.col))
-            .map_or(1, |c| c.width);
+        let cell_w = if self.cur.col == 0 {
+            self.rows
+                .get(self.cur.row)
+                .map_or(1, |r| display::first_cell_width(&r.text))
+        } else {
+            let cells = self.cells(self.cur.row);
+            let idx = cells
+                .partition_point(|c| c.col <= self.cur.col)
+                .saturating_sub(1);
+            cells.get(idx).map_or(1, |c| c.width)
+        };
         let end = self.cur.col + cell_w;
         if self.cur.col < self.hscroll {
             self.hscroll = self.cur.col;
@@ -560,5 +599,43 @@ mod tests {
         let c = row_cells("\tx\r");
         let cols: Vec<_> = c.iter().map(|c| (c.col, c.width, c.class)).collect();
         assert_eq!(cols, [(0, 4, Class::Blank), (4, 1, Class::Word)]);
+    }
+
+    #[test]
+    fn row_cells_ascii_fast_path_matches_general_path() {
+        let all_printable: String = (0x20u8..=0x7Eu8).map(char::from).collect();
+        for s in [
+            "",
+            "\r",
+            all_printable.as_str(),
+            &format!("{all_printable}\r"),
+            "let foo_1 = bar(x + 2); // ok",
+        ] {
+            let expected: Vec<Cell> = display::cells(s)
+                .into_iter()
+                .map(|c| {
+                    let class = match c.glyph {
+                        Glyph::Tab => Class::Blank,
+                        Glyph::Control => Class::Punct,
+                        Glyph::Text(g) => {
+                            let ch = g.chars().next().unwrap_or(' ');
+                            if ch.is_whitespace() {
+                                Class::Blank
+                            } else if ch.is_alphanumeric() || ch == '_' {
+                                Class::Word
+                            } else {
+                                Class::Punct
+                            }
+                        }
+                    };
+                    Cell {
+                        col: c.col,
+                        width: c.width,
+                        class,
+                    }
+                })
+                .collect();
+            assert_eq!(row_cells(s), expected, "row_cells({s:?})");
+        }
     }
 }

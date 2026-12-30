@@ -68,8 +68,8 @@ both tools.
    untracked paths.
 3. Opening a commit runs `show(commit, context)` on a loader thread
    (`git show -p`, `jj diff --git`), parsed into files, hunks and lines with
-   old and new line numbers. Rows render at once; syntax colours follow as
-   a second event.
+   old and new line numbers. Rows render at once; syntax colours follow
+   as further events, a file at a time.
 4. A comment freezes its side, lines and excerpt when `c` is pressed and
    goes into the batch through `Review::add`.
 5. `<leader>rr` re-reads the batch, exports it and hands it back; the sent
@@ -204,6 +204,14 @@ action that starts it.
   accepted: per hunk is cheap and the diff shows before the colours.
   Highlighting yields foreground colours only; row backgrounds stay the
   renderer's.
+- **Highlighting a large diff.** Up to 8 threads each take a file, from
+  the cursor's file on, and hand over the head of a long file before the
+  rest. The loader works out the file the view opens on before any thread
+  takes one, and that file's colours are always the first out. A context line is parsed once while both sides are in the same
+  state. Leaving or reloading a view stops its highlighting. The colours of
+  the last 16 commits (at most 128 MB) are kept per context mode, with a
+  hash of the diff they are for: `git replace` can change what a commit ID
+  shows. A working copy's never are.
 - **Wrapping keeps the cell-column cursor.** Long lines scroll
   horizontally by display width, unless `[view] wrap` is on in the
   unified layout. A wrapped row breaks at grapheme starts into screen

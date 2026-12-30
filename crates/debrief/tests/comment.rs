@@ -565,6 +565,56 @@ fn the_picker_lists_the_whole_batch_and_goes_to_a_comment() {
     assert_eq!(app.commit_cursor().row, added(&app, "a40 new"));
 }
 
+/// The loader knows the picked comment's file before it colours any.
+#[test]
+fn picker_enter_colours_the_comments_file_first() {
+    use debrief::app::AppEvent;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    let files = |n: usize| {
+        let file = |p: &str, lines| w(p, format!("fn f() {{ {n} }}\n").repeat(lines));
+        vec![file("a.rs", 1), file("b.rs", 1), file("z.rs", 400)]
+    };
+    git_repo(&root, &[("one", files(1)), ("two", files(2))]);
+    let f = Fixture {
+        root: root.canonicalize().unwrap(),
+        cache: tmp.path().join("cache"),
+        _tmp: tmp,
+    };
+    // From the other commit: this one's colours are not kept yet.
+    let mut app = app_on(&f.root, &f.cache);
+    let top = app.rows()[0].info.commit.clone();
+    add_diff(&f, &top, "z.rs", 3, "here");
+    keys(&mut app, "G");
+    press(&mut app, KeyCode::Enter);
+    assert_eq!(app.screen(), Screen::Commit(1));
+    let (tx, rx) = std::sync::mpsc::channel();
+    app.set_sender(tx);
+    keys(&mut app, " rl");
+    press(&mut app, KeyCode::Enter);
+    let next = || rx.recv_timeout(std::time::Duration::from_secs(20)).unwrap();
+    let AppEvent::Loaded {
+        request,
+        result: Ok(diff),
+    } = next()
+    else {
+        panic!("the diff comes first");
+    };
+    let AppEvent::Highlighted { batch, .. } = next() else {
+        panic!("then its colours");
+    };
+    let path = diff.files[batch.files[0].0].new_path.as_deref();
+    assert_eq!(path, Some("z.rs"));
+    let result = Ok(diff);
+    app.event(AppEvent::Loaded { request, result });
+    let row = &app.commit_rows()[app.commit_cursor().row];
+    assert_eq!(
+        row.kind,
+        debrief::app::RowKind::Line(debrief::vcs::LineKind::Added)
+    );
+    assert_eq!(app.current_file(), batch.files.first().map(|f| f.0));
+}
+
 #[test]
 fn picker_enter_on_a_ramble_md_comment_hands_it_to_ramble() {
     let f = fixture();

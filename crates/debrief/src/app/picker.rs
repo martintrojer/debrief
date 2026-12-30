@@ -388,7 +388,10 @@ impl App {
         let open =
             matches!(self.screen, Screen::Commit(_)) && self.commit_id() == Some(&rev.commit);
         if !open {
+            // Known before the load starts, so its colours start there.
+            self.open_at = Some(c.clone());
             self.open_index(i);
+            self.open_at = None;
         }
         match &mut self.commit {
             Some(v) if v.loading => v.goto_comment = Some(c),

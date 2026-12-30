@@ -672,8 +672,10 @@ fn colours_follow_the_diff_and_stale_ones_are_dropped() {
     // Colours for a commit no longer open are dropped.
     press(&mut app, KeyCode::Esc);
     press(&mut app, KeyCode::Enter);
+    // Sent before the view closes: a later load would send none.
+    let mut evs = take(&rx, 2);
     keys(&mut app, "]]");
-    let evs = take(&rx, 4);
+    evs.extend(take(&rx, 2));
     let newest = evs
         .iter()
         .filter_map(|e| match e {
@@ -699,6 +701,173 @@ fn colours_follow_the_diff_and_stale_ones_are_dropped() {
     );
     app.event(fresh.next().unwrap());
     assert!(app.commit_spans(&added(&app)).is_some());
+}
+
+/// Leaving a commit stops its highlighting; going back to one that was
+/// coloured in full brings all its colours in one event, per context.
+#[test]
+fn a_revisit_reuses_the_colours_and_leaving_stops_them() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    std::fs::create_dir(&root).unwrap();
+    git(&root, &["init", "-q"]);
+    std::fs::write(root.join("a.rs"), "fn a() {}\n").unwrap();
+    commit(&root, "small");
+    let body = "fn f(x: u32) -> String { format!(\"{x}\") } // note\n".repeat(400);
+    for i in 0..12 {
+        std::fs::write(root.join(format!("f{i:02}.rs")), &body).unwrap();
+    }
+    commit(&root, "large");
+    let root = root.canonicalize().unwrap();
+    let mut app = open(&root, &tmp.path().join("cache"));
+    let (tx, rx) = mpsc::channel();
+    app.set_sender(tx);
+    let all = |app: &App| {
+        let mut lines = app
+            .commit_rows()
+            .iter()
+            .filter(|r| matches!(r.kind, RowKind::Line(_)));
+        lines.all(|r| app.commit_spans(r).is_some())
+    };
+    // Feed events until the last colours of the load just started; how
+    // many batches it sent. An earlier load's may still come in between.
+    let colour = |app: &mut App| {
+        let (mut load, mut n) = (None, 0);
+        loop {
+            let ev = take(&rx, 1).pop().unwrap();
+            let mut done = false;
+            match &ev {
+                AppEvent::Loaded { request, .. } => load = Some(*request),
+                AppEvent::Highlighted { request, batch } if load == Some(*request) => {
+                    n += 1;
+                    done = batch.done;
+                }
+                _ => {}
+            }
+            app.event(ev);
+            if done {
+                return n;
+            }
+        }
+    };
+    keys(&mut app, "gg");
+    press(&mut app, KeyCode::Enter);
+    // The diff and its first colours, then away.
+    for ev in take(&rx, 2) {
+        app.event(ev);
+    }
+    assert!(!all(&app));
+    keys(&mut app, "]]");
+    colour(&mut app);
+    assert_eq!(app.commit_rows()[0].text, "small");
+    assert!(all(&app));
+    keys(&mut app, "[[");
+    // Three batches a file: after 32, 128 and 400 lines.
+    assert_eq!(colour(&mut app), 12 * 3, "not kept half done");
+    assert!(all(&app));
+    press(&mut app, KeyCode::Esc);
+    press(&mut app, KeyCode::Enter);
+    assert_eq!(colour(&mut app), 1, "kept");
+    assert!(all(&app));
+    keys(&mut app, "T");
+    assert_eq!(colour(&mut app), 12 * 3, "the full file has its own");
+    keys(&mut app, "T");
+    assert_eq!(colour(&mut app), 1);
+}
+
+/// The files of the first colours of a load whose events have not reached
+/// the app yet: the loader has to know by itself where the view opens.
+fn first_coloured(rx: &mpsc::Receiver<AppEvent>) -> Vec<String> {
+    let evs = take(rx, 2);
+    let [
+        AppEvent::Loaded { result: Ok(d), .. },
+        AppEvent::Highlighted { batch, .. },
+    ] = evs.as_slice()
+    else {
+        panic!("{evs:?}");
+    };
+    let path = |i: usize| d.files[i].new_path.clone().unwrap();
+    batch.files.iter().map(|(i, _)| path(*i)).collect()
+}
+
+/// Two commits that change `a00.rs` .. `a11.rs` (short) and `z.rs` (long).
+fn many_files() -> (tempfile::TempDir, PathBuf) {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    let files = |n: usize| {
+        let mut files: Vec<_> = (0..12)
+            .map(|i| w(&format!("a{i:02}.rs"), format!("fn a() {{ {n} }}\n")))
+            .collect();
+        files.push(w("z.rs", format!("fn z() {{ {n} }}\n").repeat(400)));
+        files
+    };
+    git_repo(&root, &[("one", files(1)), ("two", files(2))]);
+    let root = root.canonicalize().unwrap();
+    (tmp, root)
+}
+
+#[test]
+fn the_file_under_the_path_filter_is_coloured_first() {
+    let (tmp, root) = many_files();
+    let mut opts = StartOptions::new(tmp.path().join("cache"));
+    opts.path = Some("z.rs".into());
+    let vcs = vcs::open(&root, vcs::OpenOptions::default()).unwrap();
+    let mut app = App::new(vcs, opts).unwrap();
+    let (tx, rx) = mpsc::channel();
+    app.set_sender(tx);
+    press(&mut app, KeyCode::Enter);
+    assert_eq!(first_coloured(&rx), ["z.rs"]);
+}
+
+#[test]
+fn a_reload_in_the_other_context_colours_the_cursors_file_first() {
+    let (tmp, root) = many_files();
+    let mut app = open(&root, &tmp.path().join("cache"));
+    // Loaded without a sender: in place.
+    press(&mut app, KeyCode::Enter);
+    keys(&mut app, "G");
+    let (tx, rx) = mpsc::channel();
+    app.set_sender(tx);
+    keys(&mut app, "T");
+    assert_eq!(first_coloured(&rx), ["z.rs"]);
+}
+
+/// `git replace` changes what a commit ID shows: colours kept for it are
+/// not those of the new text, even when each line is as long as before.
+#[test]
+fn a_replaced_commit_gets_its_own_colours() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    std::fs::create_dir(&root).unwrap();
+    git(&root, &["init", "-q"]);
+    std::fs::write(root.join("a.rs"), "fn foo() {}\n").unwrap();
+    commit(&root, "c");
+    let root = root.canonicalize().unwrap();
+    let mut app = open(&root, &tmp.path().join("cache"));
+    let colours = |app: &App| {
+        let rows = app.commit_rows();
+        let r = rows
+            .iter()
+            .find(|r| r.kind == RowKind::Line(LineKind::Added))
+            .unwrap();
+        (r.text.clone(), app.commit_spans(r).unwrap().to_vec())
+    };
+    press(&mut app, KeyCode::Enter);
+    let (text, code) = colours(&app);
+    assert_eq!(text, "fn foo() {}");
+    press(&mut app, KeyCode::Esc);
+    let old = git(&root, &["rev-parse", "HEAD"]);
+    std::fs::write(root.join("a.rs"), "// comment!\n").unwrap();
+    git(&root, &["add", "."]);
+    git(&root, &["commit", "-q", "--amend", "-m", "c"]);
+    let new = git(&root, &["rev-parse", "HEAD"]);
+    git(&root, &["replace", old.trim(), new.trim()]);
+    press(&mut app, KeyCode::Enter);
+    let (text, comment) = colours(&app);
+    assert_eq!(text, "// comment!");
+    assert_ne!(comment, code);
+    let fg = comment[0].0.fg;
+    assert!(comment.iter().all(|(s, _)| s.fg == fg), "{comment:?}");
 }
 
 /// `g?` lists a key and its description once, on the log and on the

@@ -247,24 +247,38 @@ use super::App;
 use super::commit::{CommitView, FilesTop, file_counts, file_path};
 use crate::vcs::CommitDiff;
 
+/// The file list of `diff`, as a tree or flat.
+fn diff_entries(diff: &CommitDiff, tree: bool) -> Vec<Entry> {
+    let items: Vec<FileItem> = diff
+        .files
+        .iter()
+        .map(|f| {
+            let (a, d) = file_counts(f);
+            (file_path(f), a, d)
+        })
+        .collect();
+    if tree {
+        build_tree(&items)
+    } else {
+        build_flat(&items)
+    }
+}
+
+fn file_order(entries: &[Entry]) -> Vec<usize> {
+    entries.iter().filter_map(|e| e.file).collect()
+}
+
+/// The order a view shows the files of `diff` in (indices into them).
+pub(super) fn diff_order(diff: &CommitDiff, tree: bool) -> Vec<usize> {
+    file_order(&diff_entries(diff, tree))
+}
+
 impl CommitView {
     /// Build the file list of `diff` in the view's mode, and the diff's
     /// file order from it.
     pub(super) fn build_entries(&mut self, diff: &CommitDiff) {
-        let items: Vec<FileItem> = diff
-            .files
-            .iter()
-            .map(|f| {
-                let (a, d) = file_counts(f);
-                (file_path(f), a, d)
-            })
-            .collect();
-        self.entries = if self.tree {
-            build_tree(&items)
-        } else {
-            build_flat(&items)
-        };
-        self.order = self.entries.iter().filter_map(|e| e.file).collect();
+        self.entries = diff_entries(diff, self.tree);
+        self.order = file_order(&self.entries);
         self.side_sel = self.side_sel.min(self.entries.len().saturating_sub(1));
     }
 

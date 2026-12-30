@@ -138,11 +138,12 @@ pub enum AppEvent {
         request: u64,
         result: Result<Option<WorkingStatus>, String>,
     },
-    /// The syntax colours of a loaded diff, tagged with the same request;
-    /// they follow its [`AppEvent::Loaded`] or [`AppEvent::WorkingLoaded`].
+    /// Syntax colours of a loaded diff, tagged with the same request; they
+    /// follow its [`AppEvent::Loaded`] or [`AppEvent::WorkingLoaded`], a
+    /// file (or the head of a long one) at a time.
     Highlighted {
         request: u64,
-        spans: highlight::DiffSpans,
+        batch: highlight::Batch,
     },
     /// A click, drag or wheel notch (only arrives when the mouse is
     /// captured, `[mouse] enabled`).
@@ -368,6 +369,10 @@ pub struct App {
     theme: crate::theme::Theme,
     /// `theme.syntax`, shared with the highlighting threads.
     syntax: std::sync::Arc<syntect::highlighting::Theme>,
+    /// Colours of the commits shown last, in `syntax`.
+    colours: highlight::Cache,
+    /// The picked comment the view about to open lands on.
+    open_at: Option<debrief_review::Comment>,
     /// Launcher key sequences after the leader, and their index.
     launch_keys: Vec<(Vec<char>, usize)>,
     /// A side effect waiting for the suspended TUI.
@@ -512,6 +517,8 @@ impl App {
             config: config::Config::default(),
             theme,
             syntax,
+            colours: highlight::Cache::default(),
+            open_at: None,
             launch_keys: Vec::new(),
             effect: None,
             runner: Box::new(launch::system_run),
@@ -626,7 +633,7 @@ impl App {
             AppEvent::Loaded { request, result } => self.loaded(request, result),
             AppEvent::WorkingLoaded { request, result } => self.working_loaded(request, result),
             AppEvent::WorkingRow { request, result } => self.working_row_loaded(request, result),
-            AppEvent::Highlighted { request, spans } => self.highlighted(request, spans),
+            AppEvent::Highlighted { request, batch } => self.highlighted(request, batch),
             AppEvent::Stat { request, result } => self.stat_loaded(request, result),
             AppEvent::LogPage { request, result } => self.page_loaded(request, result),
             AppEvent::FoldLoaded {

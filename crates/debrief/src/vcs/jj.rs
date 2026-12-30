@@ -520,13 +520,7 @@ impl Vcs for Jj {
                 r#"if(!remote, stringify(name) ++ "\n")"#,
             ],
         )?;
-        let mut names: Vec<String> = Vec::new();
-        for l in out.lines().filter(|l| !l.is_empty()) {
-            if !names.iter().any(|n| n == l) {
-                names.push(l.to_string());
-            }
-        }
-        Ok(names)
+        Ok(parse_bookmark_names(&out))
     }
 
     fn current_branch(&self) -> Result<Option<String>> {
@@ -719,6 +713,14 @@ fn parse_tagged(out: &str) -> Vec<Tagged<'_>> {
         .collect()
 }
 
+fn parse_bookmark_names(out: &str) -> Vec<String> {
+    let mut seen = HashSet::new();
+    out.lines()
+        .filter(|&name| !name.is_empty() && seen.insert(name))
+        .map(str::to_owned)
+        .collect()
+}
+
 fn parse_log(out: &str) -> Result<Vec<CommitInfo>> {
     out.split('\x1e')
         .filter(|r| !r.trim().is_empty())
@@ -759,4 +761,29 @@ fn parse_record(rec: &str) -> Result<CommitInfo> {
         summary: summary.to_string(),
         parents: parents.split_whitespace().map(str::to_string).collect(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fmt::Write;
+
+    use super::parse_bookmark_names;
+
+    #[test]
+    fn bookmark_names_keep_first_occurrence_order() {
+        let expected: Vec<_> = std::iter::once("recent".to_owned())
+            .chain((0..50_000).rev().map(|i| format!("bookmark-{i:05}")))
+            .collect();
+        let mut out = String::from("recent\n\n");
+        for name in &expected[1..] {
+            writeln!(out, "{name}\n{name}").unwrap();
+        }
+        out.push_str("recent\nbookmark-49999");
+
+        let names = parse_bookmark_names(&out);
+        assert_eq!(names.len(), expected.len());
+        for (name, first) in names.iter().zip(&expected) {
+            assert_eq!(name, first);
+        }
+    }
 }

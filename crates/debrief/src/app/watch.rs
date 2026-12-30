@@ -16,7 +16,7 @@
 //! symlink. A change to an active ignore file rebuilds the rules and
 //! counts. A change to the index marks the tracked set stale.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
@@ -316,10 +316,10 @@ pub struct TreeFilter {
     tracked_stale: bool,
 }
 
-/// Ignore rules: one matcher per `.gitignore` (rooted at its dir), deepest
-/// first, then the repo-wide ones.
+/// Ignore rules: one matcher per directory containing a .gitignore,
+/// plus the repo-wide rules.
 struct Rules {
-    nested: Vec<(PathBuf, Gitignore)>,
+    nested: HashMap<PathBuf, Gitignore>,
     global: Gitignore,
 }
 
@@ -332,7 +332,7 @@ impl TreeFilter {
         );
         let git_dir = canon(&git_dir);
         let index = git_path(&root, "index")?;
-        let mut sources = vec![git_path(&root, "info/exclude")?];
+        let mut sources = Vec::new();
         match git_line(&root, &["config", "--path", "core.excludesFile"]) {
             // git reads a relative path from the top of the work tree.
             Ok(Some(p)) => sources.push(root.join(p)),
@@ -342,6 +342,8 @@ impl TreeFilter {
                 }
             }
         }
+        // Later patterns win. Git gives info/exclude priority over core.excludesFile.
+        sources.push(git_path(&root, "info/exclude")?);
         let mut global = Vec::new();
         for s in sources {
             let named = canon_parent(&s);
@@ -409,7 +411,7 @@ impl TreeFilter {
                 && !path.starts_with(&self.git_dir)
                 && path
                     .parent()
-                    .is_some_and(|dir| !self.rules.ignored(dir, true)))
+                    .is_some_and(|dir| !self.rules.ignored(&self.root, dir, true)))
     }
 
     /// Whether a change to `path` should refresh the working copy. The
@@ -444,7 +446,7 @@ impl TreeFilter {
         }
         // git sees a symlink as a file, wherever it points.
         let is_dir = path.symlink_metadata().is_ok_and(|m| m.is_dir());
-        if !self.rules.ignored(path, is_dir) {
+        if !self.rules.ignored(&self.root, path, is_dir) {
             return true;
         }
         self.is_tracked(path)
@@ -453,31 +455,34 @@ impl TreeFilter {
 
 impl Rules {
     fn build(root: &Path, git_dir: &Path, global: &[PathBuf]) -> Rules {
-        let mut nested = Vec::new();
-        // The walk skips what is already ignored, as git does.
-        let walk = ignore::WalkBuilder::new(root)
-            .hidden(false)
+        let mut nested = HashMap::new();
+        // Prune excluded directories using the same repo-wide sources as the filter.
+        let mut walk = ignore::WalkBuilder::new(root);
+        walk.hidden(false)
+            .ignore(false)
             .parents(false)
+            .git_global(false)
+            .git_exclude(false)
             .require_git(false)
+            .current_dir(root)
             .filter_entry({
                 let git_dir = git_dir.to_path_buf();
                 move |e| !e.path().starts_with(&git_dir) && e.file_name() != ".git"
-            })
-            .build();
-        for e in walk.flatten() {
+            });
+        let mut b = GitignoreBuilder::new(root);
+        for g in global {
+            if g.is_file() {
+                let _ = walk.add_ignore(g);
+                let _ = b.add(g);
+            }
+        }
+        for e in walk.build().flatten() {
             if e.file_type().is_some_and(|t| t.is_dir())
                 && let Some(file) = gitignore_in(e.path())
             {
                 // The walk can filter out a .gitignore that ignores itself.
                 let (gi, _) = Gitignore::new(&file);
-                nested.push((e.into_path(), gi));
-            }
-        }
-        nested.sort_by_key(|(d, _)| std::cmp::Reverse(d.components().count()));
-        let mut b = GitignoreBuilder::new(root);
-        for g in global {
-            if g.is_file() {
-                let _ = b.add(g);
+                nested.insert(e.into_path(), gi);
             }
         }
         Rules {
@@ -497,10 +502,10 @@ impl Rules {
         for dir in ancestors.into_iter().rev() {
             // Git skips ignore files in excluded directories. Check from
             // the root so changed outer rules get noticed before pruning.
-            if self.ignored(dir, true) {
+            if self.ignored_entry(root, dir, true) {
                 return false;
             }
-            let known = self.nested.iter().any(|(d, _)| d == dir);
+            let known = self.nested.contains_key(dir);
             if known != gitignore_in(dir).is_some() {
                 return true;
             }
@@ -508,28 +513,34 @@ impl Rules {
         false
     }
 
-    /// git's verdict on `path` (or a parent dir of it): the deepest
-    /// `.gitignore` with an opinion wins, then the repo-wide rules.
-    fn ignored(&self, path: &Path, is_dir: bool) -> bool {
-        for (dir, gi) in &self.nested {
-            if !path.starts_with(dir) || path == dir {
-                continue;
-            }
-            match gi.matched_path_or_any_parents(path, is_dir) {
-                Match::Ignore(_) => return true,
-                Match::Whitelist(_) => return false,
-                Match::None => {}
+    /// Git stops at the first excluded directory on the way to the path.
+    fn ignored(&self, root: &Path, path: &Path, is_dir: bool) -> bool {
+        let entries: Vec<_> = path
+            .ancestors()
+            .take_while(|p| p.starts_with(root))
+            .collect();
+        entries
+            .into_iter()
+            .rev()
+            .any(|entry| self.ignored_entry(root, entry, entry != path || is_dir))
+    }
+
+    /// Match this entry using the closest enclosing .gitignore with an
+    /// opinion, then the repo-wide rules.
+    fn ignored_entry(&self, root: &Path, path: &Path, is_dir: bool) -> bool {
+        if path == root {
+            return false;
+        }
+        for dir in path.ancestors().skip(1).take_while(|d| d.starts_with(root)) {
+            if let Some(gi) = self.nested.get(dir) {
+                match gi.matched(path, is_dir) {
+                    Match::Ignore(_) => return true,
+                    Match::Whitelist(_) => return false,
+                    Match::None => {}
+                }
             }
         }
-        let Ok(rel) = path.strip_prefix(self.global.path()) else {
-            return false;
-        };
-        if rel.as_os_str().is_empty() {
-            return false;
-        }
-        self.global
-            .matched_path_or_any_parents(path, is_dir)
-            .is_ignore()
+        self.global.matched(path, is_dir).is_ignore()
     }
 }
 

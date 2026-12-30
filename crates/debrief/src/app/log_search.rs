@@ -58,6 +58,51 @@ fn row_matches(r: &Row, pat: &str) -> bool {
     .any(|f| !find_all(f, pat).is_empty())
 }
 
+fn search_once(rows: &[Row], pat: &str, cur: usize, forward: bool) -> Option<(usize, bool)> {
+    let matches = |&i: &usize| row_matches(&rows[i], pat);
+    // The wrap pass includes the cursor as its last candidate.
+    if forward {
+        let split = cur.saturating_add(1).min(rows.len());
+        (split..rows.len())
+            .find(matches)
+            .map(|i| (i, false))
+            .or_else(|| (0..split).find(matches).map(|i| (i, true)))
+    } else {
+        let split = cur.min(rows.len());
+        (0..split)
+            .rev()
+            .find(matches)
+            .map(|i| (i, false))
+            .or_else(|| (split..rows.len()).rev().find(matches).map(|i| (i, true)))
+    }
+}
+
+fn search_counted(
+    rows: &[Row],
+    pat: &str,
+    mut cur: usize,
+    forward: bool,
+    count: usize,
+) -> Option<(usize, bool)> {
+    let hits: Vec<usize> = (0..rows.len())
+        .filter(|&i| row_matches(&rows[i], pat))
+        .collect();
+    let (first, last) = (hits.first()?, hits.last()?);
+    let mut wrapped = false;
+    for _ in 0..count.max(1) {
+        let next = if forward {
+            hits.iter().find(|&&h| h > cur)
+        } else {
+            hits.iter().rev().find(|&&h| h < cur)
+        };
+        cur = *next.unwrap_or_else(|| {
+            wrapped = true;
+            if forward { first } else { last }
+        });
+    }
+    Some((cur, wrapped))
+}
+
 impl App {
     /// The log's open prompt: `path: foo` (see `path_filter`), `/foo`,
     /// `?foo` or `filter: foo`.
@@ -347,14 +392,23 @@ impl App {
     /// `n` (`same`) / `N`, `count` times; wraps around the ends. On the
     /// commit screen it moves the commit list's cursor.
     pub(super) fn log_search_next(&mut self, same: bool, count: usize) {
-        let pat = self.log_search.pattern.clone();
+        let pat = &self.log_search.pattern;
         if pat.is_empty() {
             return self.set_status("no previous search");
         }
-        let hits: Vec<usize> = (0..self.rows.len())
-            .filter(|&i| row_matches(&self.rows[i], &pat))
-            .collect();
-        let (Some(&first), Some(&last)) = (hits.first(), hits.last()) else {
+        let forward = self.log_search.forward == same;
+        let list = matches!(self.screen, Screen::Commit(_));
+        let cur = if list {
+            self.commit_list.cursor
+        } else {
+            self.cursor
+        };
+        let found = if count == 1 {
+            search_once(&self.rows, pat, cur, forward)
+        } else {
+            search_counted(&self.rows, pat, cur, forward, count)
+        };
+        let Some((cur, wrapped)) = found else {
             let more = if self.log_more() {
                 format!("  {NOT_LOADED}")
             } else {
@@ -362,25 +416,6 @@ impl App {
             };
             return self.set_status(format!("pattern not found: {pat}{more}"));
         };
-        let forward = self.log_search.forward == same;
-        let list = matches!(self.screen, Screen::Commit(_));
-        let mut cur = if list {
-            self.commit_list.cursor
-        } else {
-            self.cursor
-        };
-        let mut wrapped = false;
-        for _ in 0..count.max(1) {
-            let next = if forward {
-                hits.iter().find(|&&h| h > cur)
-            } else {
-                hits.iter().rev().find(|&&h| h < cur)
-            };
-            cur = *next.unwrap_or_else(|| {
-                wrapped = true;
-                if forward { &first } else { &last }
-            });
-        }
         if list {
             self.commit_list.cursor = cur;
             self.commit_list_keep_visible();
@@ -399,8 +434,109 @@ impl App {
 
 #[cfg(test)]
 mod tests {
-    use crate::app::test_support::app;
-    use crate::app::{Mode, Screen};
+    use crate::app::test_support::{app, fake_app};
+    use crate::app::{FOLD_MORE_PREFIX, Mode, Screen};
+
+    // The original full-scan navigation over a sorted list of hits.
+    fn full_scan_step(
+        pattern: &str,
+        hits: &[usize],
+        mut cur: usize,
+        forward: bool,
+        count: usize,
+    ) -> (usize, String) {
+        if pattern.is_empty() {
+            return (cur, "no previous search".into());
+        }
+        let (Some(first), Some(last)) = (hits.first(), hits.last()) else {
+            return (cur, format!("pattern not found: {pattern}"));
+        };
+        let mut wrapped = false;
+        for _ in 0..count.max(1) {
+            let next = if forward {
+                hits.iter().find(|&&h| h > cur)
+            } else {
+                hits.iter().rev().find(|&&h| h < cur)
+            };
+            cur = *next.unwrap_or_else(|| {
+                wrapped = true;
+                if forward { first } else { last }
+            });
+        }
+        let status = match (wrapped, forward) {
+            (true, true) => "search hit BOTTOM, continuing at TOP",
+            (true, false) => "search hit TOP, continuing at BOTTOM",
+            (false, _) => "existing status",
+        };
+        (cur, status.into())
+    }
+
+    #[test]
+    fn log_and_commit_list_search_agree_with_full_scan() {
+        let (_tmp, mut a) = fake_app();
+        let template = a.rows[0].clone();
+        let rows: Vec<_> = ["Refactor", "other", "refactor", "more refactor", "other"]
+            .into_iter()
+            .enumerate()
+            .map(|(i, summary)| {
+                let mut row = template.clone();
+                row.info.commit = format!("commit-{i}");
+                row.info.summary = summary.into();
+                match i {
+                    1 => row.info.author = "Rémy".into(),
+                    2 => {
+                        row.info.change = Some("xyz".into());
+                        row.depth = 1;
+                        row.merge = Some("commit-1".into());
+                    }
+                    3 => row.info.commit = format!("{FOLD_MORE_PREFIX}commit-1:parent"),
+                    _ => {}
+                }
+                row
+            })
+            .collect();
+        a.all_rows = rows.clone();
+        for len in [0, 1, rows.len()] {
+            a.rows = rows[..len].to_vec();
+            for (pattern, hits) in [
+                ("refactor", &[0, 2][..]),
+                ("Refactor", &[0][..]),
+                ("rémy", &[1][..]),
+                ("xyz", &[2][..]),
+                ("commit-4", &[4][..]),
+                ("more", &[][..]),
+                ("", &[][..]),
+            ] {
+                let hits = &hits[..hits.partition_point(|&i| i < len)];
+                a.log_search.pattern = pattern.into();
+                for (screen, list) in [(Screen::Log, false), (Screen::Commit(0), true)] {
+                    a.screen = screen;
+                    for cur in (0..=len).chain([usize::MAX]) {
+                        for (start_forward, same) in
+                            [(true, true), (true, false), (false, true), (false, false)]
+                        {
+                            a.log_search.forward = start_forward;
+                            let forward = start_forward == same;
+                            for count in [0, 1, 2, 3, 8] {
+                                a.cursor = if list { 1 } else { cur };
+                                a.commit_list.cursor = if list { cur } else { 1 };
+                                a.set_status("existing status");
+                                let (dest, status) =
+                                    full_scan_step(pattern, hits, cur, forward, count);
+                                a.log_search_next(same, count);
+                                let (log, list) = if list { (1, dest) } else { (dest, 1) };
+                                assert_eq!(
+                                    (a.cursor(), a.commit_list_cursor(), a.status(), a.screen()),
+                                    (log, list, status.as_str(), screen),
+                                    "{pattern:?}, {len} rows, cursor {cur}, forward {forward}, count {count}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     fn summaries(a: &crate::app::App) -> Vec<String> {
         a.rows().iter().map(|r| r.info.summary.clone()).collect()

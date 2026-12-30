@@ -704,6 +704,12 @@ fn log_search_moves_and_reports_misses() {
     key(&mut app, 'n');
     assert_eq!(app.rows()[app.cursor()].info.summary, "commit 0");
     assert_eq!(app.status(), "search hit TOP, continuing at BOTTOM");
+    keys(&mut app, "2N");
+    assert_eq!(app.rows()[app.cursor()].info.summary, "commit 3");
+    assert_eq!(app.status(), "search hit BOTTOM, continuing at TOP");
+    keys(&mut app, "7n");
+    assert_eq!(app.rows()[app.cursor()].info.summary, "commit 0");
+    assert_eq!(app.status(), "search hit TOP, continuing at BOTTOM");
 }
 
 #[test]

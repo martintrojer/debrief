@@ -198,10 +198,12 @@ action that starts it.
   renderer's.
 - **Highlighting a large diff.** Up to 8 threads each take a file, from
   the cursor's file on, and hand over the head of a long file before the
-  rest. A context line is parsed once while both sides are in the same
+  rest. The loader works out the file the view opens on before any thread
+  takes one, and that file's colours are always the first out. A context line is parsed once while both sides are in the same
   state. Leaving or reloading a view stops its highlighting. The colours of
-  the last 16 commits (at most 128 MB) are kept per context mode; a working
-  copy's never are, as its ID does not stand for its content.
+  the last 16 commits (at most 128 MB) are kept per context mode, with a
+  hash of the diff they are for: `git replace` can change what a commit ID
+  shows. A working copy's never are.
 - **Wrapping keeps the cell-column cursor.** Long lines scroll
   horizontally by display width, unless `[view] wrap` is on in the
   unified layout. A wrapped row breaks at grapheme starts into screen

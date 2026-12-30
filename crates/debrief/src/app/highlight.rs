@@ -18,7 +18,9 @@
 //! cursor and those after it first, and the head of a long file before the
 //! rest. A [`Job`] is its remote control; [`Cache`] keeps finished diffs.
 
+use std::cell::Cell;
 use std::collections::{BTreeSet, VecDeque};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::ops::Range;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -74,6 +76,9 @@ pub struct Batch {
     pub files: Vec<(usize, FileSpans)>,
     /// Nothing follows: the diff has all its colours.
     pub done: bool,
+    /// With `done`, for a diff whose colours may be kept: what they are
+    /// the colours of.
+    pub fingerprint: Option<Fingerprint>,
 }
 
 /// A running [`highlight_diff`], steered from another thread.
@@ -100,7 +105,7 @@ impl Job {
         self.cancelled.store(true, Ordering::Relaxed);
     }
 
-    fn cancelled(&self) -> bool {
+    pub fn cancelled(&self) -> bool {
         self.cancelled.load(Ordering::Relaxed)
     }
 
@@ -182,8 +187,9 @@ fn first_line(f: &FileDiff) -> Option<&str> {
 
 /// Highlight the files of `diff`, several at once, and hand each to `emit`
 /// as it is ready: in `order` (indices into `diff.files`), but from the
-/// job's focus on first. A long file comes in growing parts. The last
-/// batch, and only that, is `done`. Nothing is emitted when no line gets
+/// job's focus on first; the first batch is always the focused file's (the
+/// next one's that gets colours). A long file comes in growing parts. The
+/// last batch, and only that, is `done`. Nothing is emitted when no line gets
 /// colours (all plain text, or too large), nor once the job is cancelled.
 ///
 /// Blocks until all is done; `emit` runs on any of the threads, one call
@@ -234,15 +240,21 @@ pub fn highlight_diff(
         (out.1)(Batch {
             files: vec![(i, Arc::new(spans))],
             done,
+            fingerprint: None,
         });
     };
-    let work = || {
+    // `sent` is called after each batch.
+    let work = |sent: &dyn Fn()| {
         while !job.cancelled()
             && let Some((i, f, syntax)) = next()
         {
-            let part = |spans: &[HunkSpans]| send(i, spans.to_vec(), false);
+            let part = |spans: &[HunkSpans]| {
+                send(i, spans.to_vec(), false);
+                sent();
+            };
             if let Some(spans) = highlight_hunks(&f.hunks, syntax, theme, job, part) {
                 send(i, spans, true);
+                sent();
             }
         }
     };
@@ -250,11 +262,15 @@ pub fn highlight_diff(
         .map_or(1, |n| n.get())
         .min(MAX_THREADS)
         .min(todo.len());
+    // The other threads start once the first batch is out (a few lines'
+    // work), so that a shorter file cannot overtake the focused one.
+    let helpers = Cell::new(threads.saturating_sub(1));
     std::thread::scope(|s| {
-        for _ in 1..threads {
-            s.spawn(work);
-        }
-        work();
+        work(&|| {
+            for _ in 0..helpers.take() {
+                s.spawn(|| work(&|| ()));
+            }
+        });
     });
 }
 
@@ -376,9 +392,52 @@ pub fn fits(diff: &CommitDiff, spans: &DiffSpans) -> bool {
         })
 }
 
-/// What a cached diff is the colours of. Only for a commit: its ID stands
-/// for its content, unlike the working copy's. The theme is not part of
-/// it, as it is fixed for the life of the app (and its cache).
+/// A 128-bit hash of what a diff's colours come from; see [`fingerprint`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Fingerprint([u64; 2]);
+
+/// The [`Fingerprint`] of `diff`: each file's paths and hunks, with their
+/// headers, start lines, and each line's kind and text.
+pub fn fingerprint(diff: &CommitDiff) -> Fingerprint {
+    // Two passes that differ in their first word.
+    let pass = |seed: u64| {
+        let mut h = DefaultHasher::new();
+        seed.hash(&mut h);
+        diff.files.len().hash(&mut h);
+        for f in &diff.files {
+            (&f.old_path, &f.new_path, f.hunks.len()).hash(&mut h);
+            for hunk in &f.hunks {
+                (&hunk.header, hunk.old_start, hunk.new_start).hash(&mut h);
+                hunk.lines.len().hash(&mut h);
+                for l in &hunk.lines {
+                    (l.kind as u8, &l.text).hash(&mut h);
+                }
+            }
+        }
+        h.finish()
+    };
+    Fingerprint([pass(0), pass(1)])
+}
+
+/// A diff's colours with what they are the colours of.
+#[derive(Debug, Clone)]
+pub struct Coloured {
+    pub spans: DiffSpans,
+    pub fingerprint: Fingerprint,
+}
+
+impl Coloured {
+    /// Whether these are the colours of `diff`.
+    pub fn is_of(&self, diff: &CommitDiff) -> bool {
+        fits(diff, &self.spans) && fingerprint(diff) == self.fingerprint
+    }
+}
+
+/// Where a cached diff's colours are found. Only for a commit: a working
+/// copy's ID says nothing about its content. A commit's can still show
+/// another diff (`git replace`), so a hit is checked with
+/// [`Coloured::is_of`]. The theme is not part of it, as it is fixed for the
+/// life of the app (and its cache).
 pub type CacheKey = (String, Context);
 
 /// The colours of the last few commits shown, so going back to one costs
@@ -386,7 +445,7 @@ pub type CacheKey = (String, Context);
 #[derive(Debug, Default)]
 pub struct Cache {
     /// With each one's size; the most recently used last.
-    entries: VecDeque<(CacheKey, DiffSpans, usize)>,
+    entries: VecDeque<(CacheKey, Coloured, usize)>,
 }
 
 impl Cache {
@@ -395,27 +454,27 @@ impl Cache {
     /// Most memory kept, for all of them.
     const MAX_BYTES: usize = 128 << 20;
 
-    pub fn get(&mut self, key: &CacheKey) -> Option<DiffSpans> {
+    pub fn get(&mut self, key: &CacheKey) -> Option<Coloured> {
         let at = self.entries.iter().position(|(k, ..)| k == key)?;
         let entry = self.entries.remove(at)?;
-        let spans = entry.1.clone();
+        let found = entry.1.clone();
         self.entries.push_back(entry);
-        Some(spans)
+        Some(found)
     }
 
-    /// Keep `spans`, dropping the least recently used to make room. One
+    /// Keep `found`, dropping the least recently used to make room. One
     /// that is too large on its own is not kept.
-    pub fn put(&mut self, key: CacheKey, spans: DiffSpans) {
-        self.put_within(key, spans, Self::MAX_BYTES);
+    pub fn put(&mut self, key: CacheKey, found: Coloured) {
+        self.put_within(key, found, Self::MAX_BYTES);
     }
 
-    fn put_within(&mut self, key: CacheKey, spans: DiffSpans, max_bytes: usize) {
+    fn put_within(&mut self, key: CacheKey, found: Coloured, max_bytes: usize) {
         self.entries.retain(|(k, ..)| *k != key);
-        let size = heap_bytes(&spans);
+        let size = heap_bytes(&found.spans);
         if size > max_bytes {
             return;
         }
-        self.entries.push_back((key, spans, size));
+        self.entries.push_back((key, found, size));
         while self.entries.len() > Self::MAX_ENTRIES
             || self.entries.iter().map(|e| e.2).sum::<usize>() > max_bytes
         {
@@ -424,9 +483,12 @@ impl Cache {
     }
 }
 
-/// About how much memory `spans` hold.
+/// The heap memory `spans` hold: every allocation's requested size. Files
+/// without colours share one `Arc`, counted for each.
 fn heap_bytes(spans: &DiffSpans) -> usize {
-    let line = |s: &Option<Spans>| s.as_ref().map_or(0, |s| 16 + size_of_val::<[_]>(s));
+    /// The strong and weak counts at the head of an `Arc`'s allocation.
+    const COUNTS: usize = 2 * size_of::<usize>();
+    let line = |s: &Option<Spans>| s.as_ref().map_or(0, |s| COUNTS + size_of_val::<[_]>(s));
     let hunk = |h: &HunkSpans| {
         let slots = (h.lines.capacity() + h.old.capacity()) * size_of::<Option<Spans>>();
         // Colours shared by both sides count once.
@@ -436,11 +498,13 @@ fn heap_bytes(spans: &DiffSpans) -> usize {
         });
         slots + h.lines.iter().map(line).sum::<usize>() + old.map(|(o, _)| line(o)).sum::<usize>()
     };
-    spans
-        .iter()
-        .map(|f| f.capacity() * size_of::<HunkSpans>() + f.iter().map(hunk).sum::<usize>())
-        .sum::<usize>()
-        + spans.capacity() * size_of::<FileSpans>()
+    let file = |f: &FileSpans| {
+        COUNTS
+            + size_of::<Vec<HunkSpans>>()
+            + f.capacity() * size_of::<HunkSpans>()
+            + f.iter().map(hunk).sum::<usize>()
+    };
+    spans.capacity() * size_of::<FileSpans>() + spans.iter().map(file).sum::<usize>()
 }
 
 /// The style `spans` give byte `b`, if any.
@@ -840,10 +904,26 @@ mod tests {
             assert_eq!(got.len(), 60, "all of them once");
             got[0]
         };
-        // The threads race for the very first place.
-        assert!(first(None) >= 60 - MAX_THREADS);
-        assert!((30 - MAX_THREADS..=30).contains(&first(Some(30))));
-        assert!(first(Some(99)) >= 60 - MAX_THREADS, "out of range: none");
+        assert_eq!(first(None), 59);
+        assert_eq!(first(Some(30)), 30);
+        assert_eq!(first(Some(99)), 59, "out of range: none");
+    }
+
+    #[test]
+    fn a_short_file_does_not_overtake_the_focused_one() {
+        let mut files: Vec<_> = (0..20)
+            .map(|_| file("a.rs", 1, mixed("x", "+", 1)))
+            .collect();
+        let long = "fn f(x: u32) -> String { format!(\"{x}\") } // note";
+        files.push(file("z.rs", 1, mixed(long, "+", 600)));
+        let diff = diff_of(files);
+        for _ in 0..10 {
+            let job = Job::default();
+            job.focus(Some(20));
+            let got = batches(&diff, &theme(), &job);
+            assert_eq!(got[0].files[0].0, 20);
+            assert!(got.last().unwrap().done);
+        }
     }
 
     #[test]
@@ -863,7 +943,10 @@ mod tests {
     fn the_cache_keeps_the_last_used_within_its_bounds() {
         let spans = |n: usize| {
             let diff = diff_of(vec![file("a.rs", 1, mixed("fn a() {}", "+", n))]);
-            colours(&diff, &theme())
+            Coloured {
+                spans: colours(&diff, &theme()),
+                fingerprint: fingerprint(&diff),
+            }
         };
         let key = |i: usize| (format!("c{i}"), Context::Default);
         let mut c = Cache::default();
@@ -875,16 +958,57 @@ mod tests {
         c.put(key(99), spans(1));
         assert!(c.get(&key(1)).is_none(), "the least recently used");
         assert!(c.get(&key(0)).is_some() && c.get(&key(99)).is_some());
-        // By size: room for two of these, not three, nor for a large one.
-        let max = heap_bytes(&spans(100)) * 5 / 2;
-        let mut c = Cache::default();
-        for i in 0..3 {
-            c.put_within(key(i), spans(100), max);
+    }
+
+    /// `files` files of one hunk of `lines` lines, each of `runs` styles
+    /// and with its own colours on the old side, and the bytes they take.
+    fn sized(files: usize, lines: usize, runs: usize) -> (Coloured, usize) {
+        let line = || -> Option<Spans> {
+            let runs: Vec<_> = (0..runs).map(|i| (Style::new(), i..i + 1)).collect();
+            Some(runs.into())
+        };
+        let file = || {
+            let side = || (0..lines).map(|_| line()).collect::<Vec<_>>();
+            let (lines, old) = (side(), side());
+            FileSpans::new(vec![HunkSpans { lines, old }])
+        };
+        let spans: DiffSpans = (0..files).map(|_| file()).collect();
+        // Worked out from the layout, on a 64-bit target: an `Arc` starts
+        // with two counts, a `Vec` is three words, a slice pointer two.
+        let word = 8;
+        let line = 2 * word + runs * size_of::<(Style, Range<usize>)>();
+        let hunk = 2 * 3 * word + 2 * lines * (2 * word + line);
+        let file = word + (2 * word + 3 * word) + hunk;
+        let fingerprint = fingerprint(&diff_of(Vec::new()));
+        (Coloured { spans, fingerprint }, files * file)
+    }
+
+    #[test]
+    #[cfg(target_pointer_width = "64")]
+    fn the_cache_counts_every_byte_it_keeps() {
+        let key = |i: usize| (format!("c{i}"), Context::Default);
+        // Many small files, where the per-file parts weigh most, and one
+        // large one.
+        for (files, lines, runs) in [(1000, 1, 1), (3, 0, 0), (1, 500, 7)] {
+            let (_, bytes) = sized(files, lines, runs);
+            let kept = |max: usize| -> Vec<usize> {
+                let mut c = Cache::default();
+                for i in 0..3 {
+                    c.put_within(key(i), sized(files, lines, runs).0, max);
+                }
+                (0..3).filter(|&i| c.get(&key(i)).is_some()).collect()
+            };
+            assert_eq!(kept(3 * bytes), [0, 1, 2]);
+            assert_eq!(kept(3 * bytes - 1), [1, 2], "the oldest goes");
+            assert_eq!(kept(2 * bytes - 1), [2]);
+            assert_eq!(kept(bytes - 1), [0; 0], "too large on its own");
         }
-        assert!(c.get(&key(0)).is_none());
-        assert!(c.get(&key(1)).is_some() && c.get(&key(2)).is_some());
-        c.put_within(key(3), spans(1000), max);
-        assert!(c.get(&key(3)).is_none() && c.get(&key(2)).is_some());
+        // One that is too large leaves the others.
+        let (small, bytes) = sized(1, 1, 1);
+        let mut c = Cache::default();
+        c.put_within(key(0), small, bytes);
+        c.put_within(key(1), sized(2, 1, 1).0, bytes);
+        assert!(c.get(&key(0)).is_some() && c.get(&key(1)).is_none());
     }
 
     #[test]
@@ -894,5 +1018,48 @@ mod tests {
         assert!(fits(&diff("fn a() {}"), &spans));
         assert!(!fits(&diff("fn ab() {}"), &spans));
         assert!(!fits(&diff_of(Vec::new()), &spans));
+    }
+
+    #[test]
+    fn changed_text_of_the_same_length_misses() {
+        let diff = |text| diff_of(vec![file("a.rs", 1, mixed(text, "+", 1))]);
+        let old = diff("fn foo() {}");
+        let found = Coloured {
+            spans: colours(&old, &theme()),
+            fingerprint: fingerprint(&old),
+        };
+        assert!(found.is_of(&diff("fn foo() {}")));
+        let new = diff("// comment!");
+        assert!(fits(&new, &found.spans), "the shape is the same");
+        assert!(!found.is_of(&new));
+    }
+
+    #[test]
+    fn the_fingerprint_covers_all_that_colours_come_from() {
+        let base = || diff_of(vec![file("a.rs", 1, mixed("ab\ncd", " +", 2))]);
+        type Change = fn(&mut FileDiff);
+        let changes: [Change; 8] = [
+            |f| f.old_path = None,
+            |f| f.new_path = Some("a.py".into()),
+            |f| f.hunks[0].header = "@@ x".into(),
+            |f| f.hunks[0].old_start = 2,
+            |f| f.hunks[0].new_start = 2,
+            |f| f.hunks[0].lines[1].kind = LineKind::Removed,
+            |f| f.hunks[0].lines[1].text = "ce".into(),
+            // The same text, cut in another place.
+            |f| {
+                f.hunks[0].lines[0].text = "abc".into();
+                f.hunks[0].lines[1].text = "d".into();
+            },
+        ];
+        let mut seen = vec![fingerprint(&base())];
+        assert_eq!(seen[0], fingerprint(&base()), "the same each time");
+        for change in changes {
+            let mut diff = base();
+            change(&mut diff.files[0]);
+            let f = fingerprint(&diff);
+            assert!(!seen.contains(&f));
+            seen.push(f);
+        }
     }
 }

@@ -24,7 +24,7 @@ use crate::vcs::{
 };
 
 use super::file_tree::Entry as FileEntry;
-use super::highlight::{self, Batch, DiffSpans, Spans};
+use super::highlight::{self, Batch, Coloured, DiffSpans, Spans};
 use super::motion::{Cell, Cursor};
 use super::search::Search;
 use super::{App, AppEvent, Mode, Screen};
@@ -337,6 +337,16 @@ pub(super) struct FilesTop {
     pub(super) follow: Option<FilesFollow>,
 }
 
+/// The first file in `order` at or under `path`, either side of a rename.
+fn file_under(diff: &CommitDiff, order: &[usize], path: &str) -> Option<usize> {
+    let under = |p: &Option<String>| p.as_deref().is_some_and(|p| crate::vcs::under(p, path));
+    order.iter().copied().find(|&i| {
+        diff.files
+            .get(i)
+            .is_some_and(|f| under(&f.new_path) || under(&f.old_path))
+    })
+}
+
 impl CommitView {
     fn new(commit: String, request: u64) -> Self {
         CommitView {
@@ -404,13 +414,7 @@ impl CommitView {
     /// The header row of the first file (in the diff's order) at or under
     /// `path`, either side of a rename.
     pub(super) fn path_row(&self, path: &str) -> Option<usize> {
-        let diff = self.diff.as_ref()?;
-        let under = |p: &Option<String>| p.as_deref().is_some_and(|p| crate::vcs::under(p, path));
-        let file = self.order.iter().copied().find(|&i| {
-            diff.files
-                .get(i)
-                .is_some_and(|f| under(&f.new_path) || under(&f.old_path))
-        })?;
+        let file = file_under(self.diff.as_ref()?, &self.order, path)?;
         self.header_row(file)
     }
 
@@ -506,24 +510,99 @@ impl Drop for Colouring {
     }
 }
 
+/// The file [`App::loaded`] puts the cursor in, as far as it is known
+/// before the diff is.
+#[derive(Debug, Default)]
+struct Landing {
+    /// A picked comment's path.
+    comment: Option<String>,
+    /// The kept line's file, else the file the cursor was in.
+    keep: Vec<String>,
+    /// The path filter, for a fresh view.
+    filter: Option<String>,
+}
+
+impl Landing {
+    /// Where the load of `v` lands under the path filter `filter`.
+    fn of(v: &CommitView, filter: Option<&str>) -> Self {
+        let anchor = match &v.keep_anchor {
+            Some((Anchor::File(path) | Anchor::Line { path, .. }, _)) => Some(path.clone()),
+            _ => None,
+        };
+        let cursor = || {
+            let f = v.diff.as_ref()?.files.get(v.file_at(v.cur.row)?)?;
+            Some(file_path(f).to_string())
+        };
+        let row = v.keep_row.and_then(|_| cursor());
+        let fresh = v.keep_row.is_none() && v.keep_anchor.is_none() && v.restore.is_none();
+        Landing {
+            comment: v.goto_comment.as_ref().map(|c| c.path.clone()),
+            keep: anchor.into_iter().chain(row).collect(),
+            filter: filter.filter(|_| fresh).map(str::to_string),
+        }
+    }
+
+    /// The file of `diff`, its files shown as a tree or flat; `None` for
+    /// the top.
+    fn file(&self, diff: &CommitDiff, tree: bool) -> Option<usize> {
+        let comment = self.comment.as_deref().and_then(|p| {
+            let on = |f: &FileDiff| file_path(f) == p || f.old_path.as_deref() == Some(p);
+            diff.files.iter().position(on)
+        });
+        let keep = || {
+            let at = |p: &String| diff.files.iter().position(|f| file_path(f) == p);
+            self.keep.iter().find_map(at)
+        };
+        let filter = || {
+            let order = super::file_tree::diff_order(diff, tree);
+            file_under(diff, &order, self.filter.as_deref()?)
+        };
+        comment.or_else(keep).or_else(filter)
+    }
+}
+
 /// What a loader needs to colour the diff it reads.
 struct Colour {
     theme: Arc<SyntaxTheme>,
     job: Arc<highlight::Job>,
+    landing: Landing,
     /// The file list is a tree: the order the files show in.
     tree: bool,
+    /// The colours may be kept: they need a fingerprint.
+    keep: bool,
     /// The colours from an earlier visit.
-    cached: Option<DiffSpans>,
+    cached: Option<Coloured>,
 }
 
 impl Colour {
+    /// Start on the file the view opens on. For a loader thread, before it
+    /// sends the diff: from then on the app moves the focus.
+    fn land(&self, diff: &CommitDiff) {
+        self.job.focus(self.landing.file(diff, self.tree));
+    }
+
     fn run(self, diff: &CommitDiff, mut emit: impl FnMut(Batch) + Send) {
-        if let Some(spans) = self.cached.filter(|s| highlight::fits(diff, s)) {
-            let files = spans.into_iter().enumerate().collect();
-            return emit(Batch { files, done: true });
+        if self.job.cancelled() {
+            return;
+        }
+        if let Some(found) = self.cached.filter(|c| c.is_of(diff)) {
+            // The check takes a while on a large diff.
+            if !self.job.cancelled() {
+                emit(Batch {
+                    files: found.spans.into_iter().enumerate().collect(),
+                    done: true,
+                    fingerprint: Some(found.fingerprint),
+                });
+            }
+            return;
         }
         let order = super::file_tree::diff_order(diff, self.tree);
-        highlight::highlight_diff(diff, &order, &self.theme, &self.job, emit);
+        highlight::highlight_diff(diff, &order, &self.theme, &self.job, |mut batch| {
+            if batch.done && self.keep {
+                batch.fingerprint = Some(highlight::fingerprint(diff));
+            }
+            emit(batch);
+        });
     }
 
     /// [`Colour::run`], each batch sent as an [`AppEvent::Highlighted`].
@@ -551,6 +630,9 @@ fn spawn_show(
             .and_then(|v| v.show(&commit, context))
             .map_err(|e| format!("{e:#}"));
         let diff = result.as_ref().ok().filter(|_| colour.is_some()).cloned();
+        if let (Some(colour), Some(diff)) = (&colour, &diff) {
+            colour.land(diff);
+        }
         if tx.send(AppEvent::Loaded { request, result }).is_err() {
             return;
         }
@@ -580,6 +662,9 @@ fn spawn_working(
             .and_then(Option::as_ref)
             .filter(|_| colour.is_some())
             .map(working_diff);
+        if let (Some(colour), Some(diff)) = (&colour, &diff) {
+            colour.land(diff);
+        }
         if tx
             .send(AppEvent::WorkingLoaded { request, result })
             .is_err()
@@ -661,7 +746,9 @@ impl App {
         let request = self.next_request;
         // The session's layout follows once the diff (and the file list
         // that narrows the pane) is in: `loaded` -> `commit_follow`.
-        self.commit = Some(CommitView::new(id, request));
+        let mut view = CommitView::new(id, request);
+        view.goto_comment = self.open_at.take();
+        self.commit = Some(view);
         // Before the load: a session sets the context it loads in.
         self.session_enter(i);
         let tree = self.files_tree;
@@ -814,8 +901,8 @@ impl App {
             return None;
         }
         let job = Arc::new(highlight::Job::default());
-        // A reload mostly shows the same files: start on the cursor's.
-        job.focus(v.file_at(v.cur.row));
+        let landing = Landing::of(v, self.opts.path.as_deref());
+        let keep = key.is_some();
         let cached = key.as_ref().and_then(|k| self.colours.get(k));
         v.colouring = Some(Colouring {
             job: job.clone(),
@@ -824,7 +911,9 @@ impl App {
         Some(Colour {
             theme: self.syntax.clone(),
             job,
+            landing,
             tree: v.tree,
+            keep,
             cached,
         })
     }
@@ -857,8 +946,10 @@ impl App {
         }
         if batch.done
             && let Some(key) = v.colouring.take().and_then(|mut c| c.key.take())
+            && let Some(fingerprint) = batch.fingerprint
         {
-            self.colours.put(key, v.spans.clone());
+            let spans = v.spans.clone();
+            self.colours.put(key, Coloured { spans, fingerprint });
         }
     }
 
@@ -1264,7 +1355,11 @@ impl App {
             v.wrap = wrap;
             v.relines();
             v.keep_visible();
-            if let Some(c) = &v.colouring {
+            // While loading, the loader sets where the new diff opens; the
+            // rows are still the last one's.
+            if !v.loading
+                && let Some(c) = &v.colouring
+            {
                 c.job.focus(v.file_at(v.cur.row));
             }
         }
@@ -1449,5 +1544,88 @@ mod tests {
                 (RowKind::Binary, NO_CONTENT),
             ]
         );
+    }
+
+    fn rust_file(path: &str) -> FileDiff {
+        FileDiff {
+            old_path: Some(path.into()),
+            new_path: Some(path.into()),
+            binary: false,
+            note: None,
+            mode_change: None,
+            copied: false,
+            hunks: vec![Hunk {
+                header: "@@ -1 +1 @@".into(),
+                old_start: 1,
+                new_start: 1,
+                lines: vec![line(LineKind::Added, "fn a() {}", false)],
+            }],
+        }
+    }
+
+    /// A view closed while its commit is still being read gets no colours,
+    /// kept or not.
+    #[test]
+    fn a_cancelled_load_sends_no_kept_colours() {
+        let diff = CommitDiff {
+            message: String::new(),
+            files: vec![rust_file("a.rs")],
+        };
+        let load = |cached: Option<Coloured>, cancel: bool| -> Vec<Batch> {
+            let colour = Colour {
+                theme: Arc::new(crate::theme::Theme::default().syntax),
+                job: Arc::default(),
+                landing: Landing::default(),
+                tree: true,
+                keep: true,
+                cached,
+            };
+            if cancel {
+                colour.job.cancel();
+            }
+            let (tx, rx) = std::sync::mpsc::channel();
+            colour.send(&diff, 1, &tx);
+            drop(tx);
+            rx.iter()
+                .map(|e| match e {
+                    AppEvent::Highlighted { batch, .. } => batch,
+                    e => panic!("{e:?}"),
+                })
+                .collect()
+        };
+        let first = load(None, false).pop().unwrap();
+        let kept = Coloured {
+            fingerprint: first.fingerprint.expect("done, and to be kept"),
+            spans: first.files.into_iter().map(|(_, s)| s).collect(),
+        };
+        let again = load(Some(kept.clone()), false);
+        assert!(again.len() == 1 && again[0].done, "a hit: {again:?}");
+        assert!(load(Some(kept), true).is_empty());
+        assert!(load(None, true).is_empty());
+    }
+
+    #[test]
+    fn a_load_lands_on_the_comment_then_the_kept_file_then_the_filter() {
+        let mut moved = rust_file("new.rs");
+        moved.old_path = Some("old.rs".into());
+        let diff = CommitDiff {
+            message: "m".into(),
+            // The tree shows `d/` before the files next to it.
+            files: vec![rust_file("a.rs"), rust_file("d/x.rs"), moved],
+        };
+        let at = |comment: Option<&str>, keep: &[&str], filter: Option<&str>| {
+            let landing = Landing {
+                comment: comment.map(str::to_string),
+                keep: keep.iter().map(|k| k.to_string()).collect(),
+                filter: filter.map(str::to_string),
+            };
+            landing.file(&diff, true)
+        };
+        assert_eq!(at(None, &[], None), None, "the top");
+        assert_eq!(at(None, &[], Some("d")), Some(1));
+        assert_eq!(at(None, &[], Some("old.rs")), Some(2));
+        assert_eq!(at(None, &["gone.rs", "a.rs"], None), Some(0));
+        assert_eq!(at(Some("old.rs"), &["a.rs"], None), Some(2));
+        assert_eq!(at(Some("gone.rs"), &["a.rs"], None), Some(0));
     }
 }

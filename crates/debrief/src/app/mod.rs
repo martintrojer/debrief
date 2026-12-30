@@ -369,6 +369,8 @@ pub struct App {
     syntax: std::sync::Arc<syntect::highlighting::Theme>,
     /// Colours of the commits shown last, in `syntax`.
     colours: highlight::Cache,
+    /// The picked comment the view about to open lands on.
+    open_at: Option<debrief_review::Comment>,
     /// Launcher key sequences after the leader, and their index.
     launch_keys: Vec<(Vec<char>, usize)>,
     /// A side effect waiting for the suspended TUI.
@@ -514,6 +516,7 @@ impl App {
             theme,
             syntax,
             colours: highlight::Cache::default(),
+            open_at: None,
             launch_keys: Vec::new(),
             effect: None,
             runner: Box::new(launch::system_run),

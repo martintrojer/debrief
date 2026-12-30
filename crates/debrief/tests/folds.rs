@@ -344,6 +344,18 @@ fn a_full_group_ends_with_a_more_row_that_loads_the_next_page() {
     keys(&mut app, "fmore");
     assert!(summaries(&app).is_empty(), "{:?}", summaries(&app));
     press(&mut app, KeyCode::Esc);
+    keys(&mut app, "/more");
+    press(&mut app, KeyCode::Enter);
+    assert_eq!(app.status(), "pattern not found: more  … more not loaded");
+    keys(&mut app, "/n2");
+    press(&mut app, KeyCode::Enter);
+    assert_eq!(cursor_summary(&app), "n2");
+    keys(&mut app, "n");
+    assert_eq!(cursor_summary(&app), "n2");
+    assert_eq!(app.status(), "search hit BOTTOM, continuing at TOP");
+    keys(&mut app, "3N");
+    assert_eq!(cursor_summary(&app), "n2");
+    assert_eq!(app.status(), "search hit TOP, continuing at BOTTOM");
     // m and w skip it; Enter on it loads the group's next page and opens
     // nothing.
     app.goto_summary("… more");

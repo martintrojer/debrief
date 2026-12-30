@@ -13,6 +13,8 @@ use crate::app::commit::gutter_width;
 use crate::app::display::{self, DisplayCell, Glyph};
 use crate::app::highlight::style_at;
 use crate::app::review::MARKER;
+use crate::app::search::ByteHit;
+use crate::app::split::spans_both;
 use crate::app::{App, DiffRow, Focus, Mode, RowKind};
 use crate::theme::Palette;
 use crate::vcs::LineKind;
@@ -110,7 +112,7 @@ pub(super) fn draw(frame: &mut Frame, app: &App, area: Rect) {
     let pane = Pane {
         rows,
         hscroll: app.commit_scroll().1,
-        hits: app.search_hits(),
+        hits: app.search_byte_hits(None),
         cursor: Some(cur.row),
         caret: focused.then_some(cur),
         // A comment being typed keeps its rows highlighted.
@@ -126,6 +128,9 @@ pub(super) fn draw(frame: &mut Frame, app: &App, area: Rect) {
     let wrap = app.commit_wraps();
     let mut y = 0;
     'rows: for (i, r) in rows.iter().enumerate().skip(top) {
+        if y >= area.height {
+            break;
+        }
         let starts = if wrap {
             app.commit_segments(i)
         } else {
@@ -176,8 +181,7 @@ pub(super) type Gutter<'a> = Box<dyn Fn(&DiffRow) -> (String, Option<(char, Colo
 pub(super) struct Pane<'a> {
     pub rows: &'a [DiffRow],
     pub hscroll: usize,
-    /// (row, first column, end column).
-    pub hits: Vec<(usize, usize, usize)>,
+    pub hits: &'a [ByteHit],
     /// The row that gets the cursor-row background.
     pub cursor: Option<usize>,
     /// Where the cursor cell is drawn (focused, on this pane).
@@ -276,8 +280,19 @@ pub(super) fn draw_row(
         return;
     }
     let syntax = app.side_spans(r, p.side);
+    let mut shown = visible(cells, seg.from, shown_w).peekable();
+    let mut hits = shown.peek().map_or(&[][..], |(first, _, _)| {
+        let hits = if p.side.is_some() && spans_both(r.kind) {
+            app.shared_search_byte_hits()
+        } else {
+            p.hits
+        };
+        let from = hits.partition_point(|(row, bytes)| (*row, bytes.end) <= (i, first.byte));
+        let hits = &hits[from..];
+        &hits[..hits.partition_point(|(row, _)| *row == i)]
+    });
     let mut col = seg.from;
-    for (c, start, end) in visible(cells, seg.from, shown_w) {
+    for (c, start, end) in shown {
         if start > col {
             spans.push(Span::styled(" ".repeat(start - col), base));
         }
@@ -285,9 +300,17 @@ pub(super) fn draw_row(
         if let Some(st) = syntax.and_then(|sp| style_at(sp, c.byte)) {
             s = s.patch(st);
         }
-        if p.hits
-            .iter()
-            .any(|&(hr, a, b)| hr == i && (a..b).contains(&c.col))
+        // col_of counts cells starting before the byte. Comparing the
+        // cell's start also handles matches inside a grapheme or cut tabs.
+        while let [(_, bytes), rest @ ..] = hits {
+            if bytes.end > c.byte {
+                break;
+            }
+            hits = rest;
+        }
+        if hits
+            .first()
+            .is_some_and(|(_, bytes)| bytes.contains(&c.byte))
         {
             s = s.bg(pal.yellow).fg(pal.bg);
         }

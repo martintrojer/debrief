@@ -32,7 +32,7 @@ pub(super) fn draw(frame: &mut Frame, app: &App, area: Rect) {
         Pane {
             rows: app.split_rows(side),
             hscroll: app.split_hscroll(side),
-            hits: app.split_search_hits(side),
+            hits: app.search_byte_hits(Some(side)),
             cursor: on.then_some(cur.row),
             caret: (on && focused).then_some(cur),
             sel: sel.filter(|_| on),

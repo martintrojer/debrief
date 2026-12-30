@@ -273,6 +273,31 @@ fn a_tab_cut_by_the_viewport_edge_keeps_its_search_hit_and_cursor() {
 }
 
 #[test]
+fn counted_search_steps_once_per_display_column() {
+    let raw = "日\ta\u{301}\u{301}b a\u{301}\u{301}c a\u{301}\u{301}d";
+    let (_tmp, mut app) = open_with(
+        vec![file(
+            Some("a"),
+            Some("a"),
+            vec![line(LineKind::Context, 1, raw)],
+        )],
+        false,
+    );
+    let r = diff_row(&app, raw);
+    goto(&mut app, r);
+    keys(&mut app, "/\u{301}");
+    app.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert_eq!(app.commit_cursor().col, 5);
+    keys(&mut app, "2n");
+    assert_eq!(app.commit_cursor().col, 11);
+    keys(&mut app, "2N");
+    assert_eq!(app.commit_cursor().col, 5);
+    keys(&mut app, "N");
+    assert_eq!(app.commit_cursor().col, 11);
+    assert_eq!(app.status(), "search hit TOP, continuing at BOTTOM");
+}
+
+#[test]
 fn cr_and_control_characters() {
     let (_tmp, mut app) = open(vec![file(
         Some("a"),

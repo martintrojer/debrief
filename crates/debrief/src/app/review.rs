@@ -193,11 +193,14 @@ impl App {
 
     /// Rows `]r` / `[r` stop on: the first marked row of each comment.
     fn review_targets(&self) -> Vec<usize> {
-        let cs = self.comments_here();
         let Some(diff) = self.commit_diff() else {
             return Vec::new();
         };
         let (rows, side) = (self.commit_rows(), self.split_side());
+        let mut cs = self.comments_here();
+        if let Some(shown) = side {
+            cs.retain(|c| c.side.unwrap_or(Side::New) == shown);
+        }
         // Scan linearly while cumulative row checks stay within one pass over
         // the diff (or for tiny batches), then build the index once for the
         // remaining comments so near-top batches stay O(pos) even on huge diffs.

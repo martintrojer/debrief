@@ -80,21 +80,25 @@ impl App {
 
     /// Re-read the batch now; errors go to the status line.
     pub(super) fn review_reload(&mut self) {
+        self.review_read(Review::reload);
+    }
+
+    fn review_read(&mut self, read: fn(&mut Review) -> std::io::Result<bool>) {
         if let Some(r) = &mut self.review
-            && let Err(e) = r.reload()
+            && let Err(e) = read(r)
         {
             let msg = format!("review: {e}");
             self.set_status(msg);
         }
     }
 
-    /// From the tick: re-read the batch at most once per [`REVIEW_POLL`].
+    /// From the tick: poll the batch at most once per [`REVIEW_POLL`].
     pub(super) fn review_tick(&mut self, now: Instant) {
         if self.review.is_none() || self.review_polled.is_some_and(|t| now < t + REVIEW_POLL) {
             return;
         }
         self.review_polled = Some(now);
-        self.review_reload();
+        self.review_read(Review::poll_reload);
         self.picker_refresh();
     }
 

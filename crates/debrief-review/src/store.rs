@@ -10,6 +10,7 @@
 
 use std::fs::{self, File, Metadata, OpenOptions};
 use std::io::{self, Read};
+#[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -24,6 +25,7 @@ const VERSION: u32 = 1;
 /// A batch file written this recently (seconds) is read again however its
 /// metadata compares: timestamps are coarse (a kernel tick, or a whole
 /// second), so a second write could leave them as they were.
+#[cfg(unix)]
 const SETTLE_SECS: i64 = 2;
 
 #[derive(Serialize, Deserialize)]
@@ -36,6 +38,7 @@ struct Batch {
 /// One version of the batch file, by identity and metadata. A rename over
 /// it changes the inode, a write in place the change time (which, unlike
 /// the modification time, can't be set back).
+#[cfg(unix)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Stamp {
     dev: u64,
@@ -45,21 +48,42 @@ struct Stamp {
     ctime: (i64, i64),
 }
 
+#[cfg(unix)]
 impl Stamp {
-    fn of(m: &Metadata) -> Stamp {
-        Stamp {
+    fn of(m: &Metadata) -> Option<Stamp> {
+        Some(Stamp {
             dev: m.dev(),
             ino: m.ino(),
             len: m.len(),
             mtime: (m.mtime(), m.mtime_nsec()),
             ctime: (m.ctime(), m.ctime_nsec()),
-        }
+        })
     }
 
     /// The stamp, if a later write is sure to change it: not when the file
     /// was written within [`SETTLE_SECS`] of `now` (unix seconds).
     fn settled(m: &Metadata, now: i64) -> Option<Stamp> {
-        (now.saturating_sub(m.mtime().max(m.ctime())) > SETTLE_SECS).then(|| Stamp::of(m))
+        if now.saturating_sub(m.mtime().max(m.ctime())) <= SETTLE_SECS {
+            return None;
+        }
+        Stamp::of(m)
+    }
+}
+
+/// No file identity to compare: there is never a stamp, so every read is
+/// of the whole file.
+#[cfg(not(unix))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Stamp {}
+
+#[cfg(not(unix))]
+impl Stamp {
+    fn of(_: &Metadata) -> Option<Stamp> {
+        None
+    }
+
+    fn settled(_: &Metadata, _: i64) -> Option<Stamp> {
+        None
     }
 }
 
@@ -70,8 +94,8 @@ pub struct Review {
     file: PathBuf,
     lock: PathBuf,
     comments: Vec<Comment>,
-    /// The file version `comments` was read from; `None` makes the next
-    /// [`Review::reload`] read the file.
+    /// The settled file version `comments` was read from, which
+    /// [`Review::poll_reload`] does not parse again; `None` if unknown.
     stamp: Option<Stamp>,
 }
 
@@ -89,8 +113,7 @@ impl Review {
             comments: Vec::new(),
             stamp: None,
         };
-        let _lock = review.lock_shared()?;
-        (review.comments, review.stamp) = review.read_stamped()?;
+        review.reload()?;
         Ok(review)
     }
 
@@ -231,21 +254,40 @@ impl Review {
         Ok(())
     }
 
-    /// Re-reads the file; true if the comments changed on disk. A file
-    /// whose identity and metadata are those of the version last read is
-    /// not read again.
+    /// Re-reads the file; true if the comments changed on disk.
     pub fn reload(&mut self) -> io::Result<bool> {
+        self.load(None)
+    }
+
+    /// [`Review::reload`] for periodic polling. The file is still opened, so
+    /// a failure to open it is reported, but it is not parsed again while its
+    /// identity and metadata are those of a settled version already read.
+    /// That can miss a write which leaves them all alone (through `mmap`,
+    /// say): before saving or sending the comments, use [`Review::reload`].
+    pub fn poll_reload(&mut self) -> io::Result<bool> {
+        self.load(self.stamp)
+    }
+
+    /// Reads the file into `comments`, unless it is still the version `skip`.
+    fn load(&mut self, skip: Option<Stamp>) -> io::Result<bool> {
         let _lock = self.lock_shared()?;
-        if let Some(stamp) = self.stamp
-            && fs::metadata(&self.file).is_ok_and(|m| Stamp::of(&m) == stamp)
-        {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX));
+        let file = self.open_file()?;
+        // Taken before the read: a write during it shows next time.
+        let meta = file.as_ref().and_then(|f| f.metadata().ok());
+        if skip.is_some() && meta.as_ref().and_then(Stamp::of) == skip {
             return Ok(false);
         }
         self.stamp = None;
-        let (comments, stamp) = self.read_stamped()?;
+        let comments = match file {
+            Some(f) => self.parse(f)?,
+            None => Vec::new(),
+        };
         let changed = comments != self.comments;
         self.comments = comments;
-        self.stamp = stamp;
+        self.stamp = meta.and_then(|m| Stamp::settled(&m, now));
         Ok(changed)
     }
 
@@ -298,21 +340,22 @@ impl Review {
     }
 
     fn read_file(&self) -> io::Result<Vec<Comment>> {
-        Ok(self.read_stamped()?.0)
+        match self.open_file()? {
+            Some(f) => self.parse(f),
+            None => Ok(Vec::new()),
+        }
     }
 
-    /// The file's comments and, once it has settled, its [`Stamp`].
-    fn read_stamped(&self) -> io::Result<(Vec<Comment>, Option<Stamp>)> {
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX));
-        let mut file = match File::open(&self.file) {
-            Ok(f) => f,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok((Vec::new(), None)),
-            Err(e) => return Err(e),
-        };
-        // Stamped before the read: a write during it shows next time.
-        let stamp = file.metadata().ok().and_then(|m| Stamp::settled(&m, now));
+    /// The batch file, if there is one.
+    fn open_file(&self) -> io::Result<Option<File>> {
+        match File::open(&self.file) {
+            Ok(f) => Ok(Some(f)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn parse(&self, mut file: File) -> io::Result<Vec<Comment>> {
         let mut bytes = Vec::new();
         file.read_to_end(&mut bytes)?;
         let batch: Batch = serde_json::from_slice(&bytes).map_err(invalid)?;
@@ -333,7 +376,7 @@ impl Review {
         }
         let mut comments = batch.comments;
         sort(&mut comments);
-        Ok((comments, stamp))
+        Ok(comments)
     }
 
     fn write_file(&self, comments: &[Comment]) -> io::Result<()> {
@@ -422,7 +465,11 @@ pub fn repo_root(path: &Path) -> PathBuf {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
+    #[cfg(unix)]
     use std::thread::sleep;
+    #[cfg(unix)]
     use std::time::Duration;
 
     use super::*;
@@ -460,30 +507,37 @@ mod tests {
         text.replacen("\"one\"", "\"uno\"", 1)
     }
 
+    /// Whether a poll parses the file: what the handle holds is dropped
+    /// first, so only a parse brings it back.
+    fn polls_the_file(r: &mut Review) -> bool {
+        r.comments.clear();
+        r.poll_reload().unwrap()
+    }
+
+    #[cfg(unix)]
     #[test]
-    fn reload_skips_only_a_settled_unchanged_file() {
-        let batches: Vec<Batch> = (0..6).map(|_| Batch::new()).collect();
-        // Just written: read every time.
+    fn only_a_poll_of_a_settled_unchanged_file_skips_the_parse() {
+        let batches: Vec<Batch> = (0..8).map(|_| Batch::new()).collect();
+        // Just written: parsed every time.
         let mut fresh = batches[0].open();
-        assert_eq!(fresh.stamp, None);
-        assert!(!fresh.reload().unwrap());
-        assert_eq!(fresh.stamp, None);
+        assert!(polls_the_file(&mut fresh));
+        assert!(polls_the_file(&mut fresh));
 
         // Past the settle time, which whole seconds round by up to one.
         sleep(Duration::from_secs(SETTLE_SECS as u64 + 1));
         let mut rs: Vec<Review> = batches.iter().map(Batch::open).collect();
-        assert!(rs.iter().all(|r| r.stamp.is_some()));
 
-        // Unchanged: not read, so what this handle holds stays.
-        rs[0].comments.clear();
-        assert!(!rs[0].reload().unwrap());
-        assert!(rs[0].comments.is_empty());
+        // Unchanged: a poll does not parse it, a reload does.
+        assert!(!polls_the_file(&mut rs[0]));
+        assert!(rs[0].comments().is_empty());
+        assert!(rs[0].reload().unwrap());
+        assert_eq!(bodies(&rs[0]), ["one", "two"]);
 
         // Another process renames a same-size file over it.
         let tmp = rs[1].file.with_extension("new");
         fs::write(&tmp, edited(&rs[1])).unwrap();
         fs::rename(&tmp, &rs[1].file).unwrap();
-        assert!(rs[1].reload().unwrap());
+        assert!(rs[1].poll_reload().unwrap());
         assert_eq!(bodies(&rs[1]), ["uno", "two"]);
 
         // A same-size write in place, the modification time put back.
@@ -491,23 +545,37 @@ mod tests {
         fs::write(&rs[2].file, edited(&rs[2])).unwrap();
         let f = OpenOptions::new().write(true).open(&rs[2].file).unwrap();
         f.set_modified(mtime).unwrap();
-        assert!(rs[2].reload().unwrap());
+        assert!(rs[2].poll_reload().unwrap());
         assert_eq!(bodies(&rs[2]), ["uno", "two"]);
 
         // Deleted.
         fs::remove_file(&rs[3].file).unwrap();
-        assert!(rs[3].reload().unwrap());
+        assert!(rs[3].poll_reload().unwrap());
         assert!(rs[3].comments().is_empty());
 
         // Unreadable as a batch: an error every time, comments kept.
         fs::write(&rs[4].file, "{").unwrap();
-        assert!(rs[4].reload().is_err());
-        assert!(rs[4].reload().is_err());
+        assert!(rs[4].poll_reload().is_err());
+        assert!(rs[4].poll_reload().is_err());
         assert_eq!(bodies(&rs[4]), ["one", "two"]);
 
         // A mutation forgets the version read.
         let id = rs[5].comments()[0].id;
         assert!(rs[5].edit(id, "uno").unwrap());
-        assert_eq!(rs[5].stamp, None);
+        assert!(polls_the_file(&mut rs[5]));
+
+        // So does a reload of a file only just written.
+        fs::write(&rs[6].file, edited(&rs[6])).unwrap();
+        assert!(rs[6].reload().unwrap());
+        assert!(polls_the_file(&mut rs[6]));
+
+        // Failing to open the file is an error even when the version matches.
+        fs::set_permissions(&rs[7].file, fs::Permissions::from_mode(0o000)).unwrap();
+        rs[7].stamp = Stamp::of(&fs::metadata(&rs[7].file).unwrap());
+        // Root opens it regardless.
+        if File::open(&rs[7].file).is_err() {
+            let e = rs[7].poll_reload().unwrap_err();
+            assert_eq!(e.kind(), io::ErrorKind::PermissionDenied);
+        }
     }
 }

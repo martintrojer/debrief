@@ -601,7 +601,9 @@ impl Colour {
             if batch.done && self.keep {
                 batch.fingerprint = Some(highlight::fingerprint(diff));
             }
-            emit(batch);
+            if !self.job.cancelled() {
+                emit(batch);
+            }
         });
     }
 
@@ -1125,13 +1127,13 @@ impl App {
                 let restore = v.restore.take();
                 // A search typed while loading saw no rows.
                 self.refresh_search();
-                self.commit_follow();
                 if let Some(r) = restore {
                     self.session_put_back(r);
                 }
                 if let Some(c) = pick {
                     self.goto_comment(&c);
                 }
+                self.commit_follow();
             }
             Err(e) => {
                 v.loading = false;

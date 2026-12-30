@@ -2,6 +2,17 @@
 
 All notable changes to debrief are documented here. Entries cover `v0.6.0` onward.
 
+## [0.6.11] - 2026-12-30
+
+### Performance
+- **Rendering & navigation**: viewport-bounded diff search highlights and binary-search `n`/`N` navigation (#2); streaming viewport display cells and lazy row cells (#3); viewport-bounded diffstat layout and rendering (#6); cached closed-merge fold status, sidebar auto-fit, and wide log fit (#9); fast-path 1-col wrap breaks/height with a 4-width LRU cache (#14); single-step early-exit log search (#15).
+- **Syntax highlighting**: progressive viewport-first, parallel, deduped, cancellable, and LRU-cached syntax highlighting (#12).
+- **Review & sessions**: viewport-bounded review markers, single-pass quit check, and metadata-gated `poll_reload` (#5); direct-key session loading on startup, paging, folds, and send (#10); ID-indexed `Review::restore` (#17); budgeted/indexed `]r`/`[r` jump targets and revision-guarded comment picker polls (#18).
+- **VCS & watcher**: batched merge fold sizes/bubbles and no-op seen write skipping (#4); cached `.gitignore` walk pruning on ignored dirs (#7) and tracked `.gitignore` loading via `git ls-files` (#13); `git branch_revset` without `refs/heads` scans and deadlock-free `run_fed` (#11); O(N) `HashSet` bookmark deduplication in `Jj::branches()` (#16); non-blocking background `jj` working-copy snapshots (#19).
+
+### Fixed
+- Serve `debrief-follow` Unix socket clients concurrently with per-read deadlines and a live-PID guard so slow or stalled clients cannot block followers or delete active sockets (#8).
+
 ## [0.6.10] - 2026-12-29
 
 ### Added
@@ -84,6 +95,7 @@ All notable changes to debrief are documented here. Entries cover `v0.6.0` onwar
 ### Docs
 - Reorganised `config.default.toml` with section banners and prose examples.
 
+[0.6.11]: https://github.com/martintrojer/debrief/compare/v0.6.10...v0.6.11
 [0.6.10]: https://github.com/martintrojer/debrief/compare/v0.6.9...v0.6.10
 [0.6.9]: https://github.com/martintrojer/debrief/compare/v0.6.8...v0.6.9
 [0.6.8]: https://github.com/martintrojer/debrief/compare/v0.6.7...v0.6.8

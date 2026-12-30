@@ -13,8 +13,9 @@ mod jj;
 
 use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
+use std::io::{ErrorKind, Write as _};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::OnceLock;
 
 use anyhow::{Context as _, Result, bail};
@@ -677,6 +678,17 @@ where
     I: IntoIterator<Item = S>,
     S: AsRef<OsStr>,
 {
+    run_fed(program, args, None)
+}
+
+/// [`run`] with `input` on stdin, written while the output is read: any
+/// of the three may be more than a pipe holds.
+fn run_fed<P, I, S>(program: P, args: I, input: Option<&[u8]>) -> Result<String>
+where
+    P: AsRef<OsStr>,
+    I: IntoIterator<Item = S>,
+    S: AsRef<OsStr>,
+{
     let program = program.as_ref();
     let mut cmd = Command::new(program);
     cmd.args(args)
@@ -685,10 +697,25 @@ where
         .env("LC_ALL", "C")
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_OPTIONAL_LOCKS", "0")
-        .stdin(std::process::Stdio::null());
-    let out = cmd
-        .output()
-        .with_context(|| format!("failed to run {}", program.display()))?;
+        .stdin(match input {
+            Some(_) => Stdio::piped(),
+            None => Stdio::null(),
+        })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let failed = || format!("failed to run {}", program.display());
+    let mut child = cmd.spawn().with_context(failed)?;
+    let pipe = child.stdin.take();
+    let (sent, out) = std::thread::scope(|s| {
+        // Dropping the pipe when done is the command's end of input.
+        let writer = pipe
+            .zip(input)
+            .map(|(mut pipe, input)| s.spawn(move || pipe.write_all(input)));
+        let out = child.wait_with_output();
+        let sent = writer.map(|w| w.join().expect("stdin writer panicked"));
+        (sent.unwrap_or(Ok(())), out)
+    });
+    let out = out.with_context(failed)?;
     if !out.status.success() {
         let args: Vec<String> = cmd
             .get_args()
@@ -701,6 +728,11 @@ where
             out.status,
             String::from_utf8_lossy(&out.stderr).trim()
         );
+    }
+    // A command may succeed without reading all of its input.
+    match sent {
+        Err(e) if e.kind() != ErrorKind::BrokenPipe => return Err(e).with_context(failed),
+        _ => {}
     }
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
@@ -805,5 +837,28 @@ mod tests {
         let ids: Vec<String> = (1..=150).rev().map(|i| format!("m{i}")).collect();
         let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
         assert_eq!(sizes(&graph, &ids), vec![Some(1); 150]);
+    }
+
+    /// More than a pipe holds on stderr and stdout before any input is
+    /// read, and more than one holds on stdin.
+    #[test]
+    fn run_fed_drains_output_while_it_writes() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let input = vec![b'i'; 1 << 20];
+            let script = "head -c 1048576 /dev/zero >&2; head -c 1048576 /dev/zero; cat";
+            tx.send(run_fed("sh", ["-c", script], Some(&input)))
+        });
+        let out = rx.recv_timeout(std::time::Duration::from_secs(30));
+        assert_eq!(out.expect("deadlock").unwrap().len(), 2 << 20);
+    }
+
+    #[test]
+    fn run_fed_judges_an_early_exit_by_its_status() {
+        let input = vec![b'i'; 1 << 20];
+        let out = run_fed("sh", ["-c", "echo done"], Some(&input)).unwrap();
+        assert_eq!(out, "done\n");
+        let e = run_fed("sh", ["-c", "echo why >&2; exit 3"], Some(&input)).unwrap_err();
+        assert!(e.to_string().ends_with(": why"), "{e:#}");
     }
 }

@@ -36,6 +36,9 @@ pub struct Seen {
     path: PathBuf,
     data: File,
     fresh: bool,
+    /// The file holds `data`: false before the first write and after a
+    /// failed one, so the next mark writes even if it adds nothing.
+    saved: bool,
 }
 
 /// `<cache>/seen/<16 hex of blake3(root)>.json`.
@@ -78,7 +81,12 @@ impl Seen {
             ),
             Err(e) => return Err(e),
         };
-        Ok(Seen { path, data, fresh })
+        Ok(Seen {
+            path,
+            data,
+            fresh,
+            saved: !fresh,
+        })
     }
 
     /// No seen file existed when this state was opened (the repo was
@@ -109,25 +117,40 @@ impl Seen {
         self.mark_all(std::slice::from_ref(c))
     }
 
+    /// Mark `commits` and their changes seen, in one write; none when the
+    /// file already holds them all.
     pub fn mark_all(&mut self, commits: &[CommitInfo]) -> io::Result<()> {
         for c in commits {
-            self.data.commits.insert(c.commit.clone());
-            if let Some(ch) = &c.change {
+            if !self.data.commits.contains(&c.commit) {
+                self.data.commits.insert(c.commit.clone());
+                self.saved = false;
+            }
+            if let Some(ch) = &c.change
+                && !self.data.changes.contains(ch)
+            {
                 self.data.changes.insert(ch.clone());
+                self.saved = false;
             }
         }
-        self.write()?;
+        if !self.saved {
+            self.write()?;
+            self.saved = true;
+        }
         self.fresh = false;
         Ok(())
     }
 
     /// The watermark: `seen` and their changes are seen, `unseen` and
-    /// their changes are not (`New` again). One write.
+    /// their changes are not (`New` again). At most one write.
     pub fn set_watermark(&mut self, seen: &[CommitInfo], unseen: &[CommitInfo]) -> io::Result<()> {
         for c in unseen {
-            self.data.commits.remove(&c.commit);
-            if let Some(ch) = &c.change {
-                self.data.changes.remove(ch);
+            if self.data.commits.remove(&c.commit) {
+                self.saved = false;
+            }
+            if let Some(ch) = &c.change
+                && self.data.changes.remove(ch)
+            {
+                self.saved = false;
             }
         }
         self.mark_all(seen)

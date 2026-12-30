@@ -25,9 +25,9 @@
 //! move that asked for it runs again, unless the cursor moved meanwhile.
 
 use crate::seen::Status;
-use crate::vcs::{CommitInfo, Kind, OpenOptions, WorkingStatus};
+use crate::vcs::{CommitInfo, Kind, OpenOptions, Vcs, WorkingStatus};
 
-use super::{App, AppEvent, Row, Screen};
+use super::{App, AppEvent, LoadedBubble, Row, Screen};
 
 /// The commit ID of git's synthetic working-copy row (not a hex ID, so it
 /// never names a commit).
@@ -47,6 +47,13 @@ pub fn is_fold_more(id: &str) -> bool {
 /// The most commits of one bubble a seen mark reads (opening a merge, or
 /// the first run); a larger bubble has only these marked.
 const BUBBLE_CAP: usize = 10_000;
+
+/// Each of `merges` with its bubble, or why it can't be read.
+fn read_bubbles(v: &dyn Vcs, merges: Vec<String>) -> Vec<LoadedBubble> {
+    let bubbles = v.bubbles(&merges, BUBBLE_CAP);
+    let bubbles = bubbles.into_iter().map(|b| b.map_err(|e| format!("{e:#}")));
+    merges.into_iter().zip(bubbles).collect()
+}
 
 /// A synthetic row's ID: git's working copy or a fold's `… more`.
 pub(super) fn is_synthetic(id: &str) -> bool {
@@ -704,21 +711,15 @@ impl App {
     }
 
     /// Read the bubbles of `merges` to mark them seen: on a worker with
-    /// an event sender (one [`AppEvent::BubbleLoaded`] per merge, in
-    /// order), inline without.
+    /// an event sender (one [`AppEvent::BubblesLoaded`] for them all),
+    /// inline without.
     pub(super) fn bubbles_request(&mut self, merges: Vec<String>) {
         if merges.is_empty() {
             return;
         }
         let Some(tx) = self.sender.clone() else {
-            for merge in merges {
-                let result = self
-                    .vcs
-                    .bubble(&merge, BUBBLE_CAP)
-                    .map_err(|e| format!("{e:#}"));
-                self.bubble_loaded(&merge, result);
-            }
-            return;
+            let bubbles = read_bubbles(&*self.vcs, merges);
+            return self.bubbles_loaded(bubbles);
         };
         let (root, opts, pin) = (
             self.vcs.root().to_path_buf(),
@@ -726,39 +727,39 @@ impl App {
             self.vcs.pinned_op(),
         );
         std::thread::spawn(move || {
-            let v = crate::vcs::reopen(&root, opts, pin);
-            for merge in merges {
-                let result = match &v {
-                    Ok(v) => v.bubble(&merge, BUBBLE_CAP),
-                    Err(e) => Err(anyhow::anyhow!("{e:#}")),
-                };
-                let result = result.map_err(|e| format!("{e:#}"));
-                if tx.send(AppEvent::BubbleLoaded { merge, result }).is_err() {
-                    return;
+            let bubbles = match crate::vcs::reopen(&root, opts, pin) {
+                Ok(v) => read_bubbles(&*v, merges),
+                Err(e) => {
+                    let e = format!("{e:#}");
+                    merges.into_iter().map(|m| (m, Err(e.clone()))).collect()
                 }
-            }
+            };
+            let _ = tx.send(AppEvent::BubblesLoaded(bubbles));
         });
     }
 
-    /// A merge's bubble from [`App::bubbles_request`]: marked seen.
-    pub(super) fn bubble_loaded(&mut self, merge: &str, result: Result<Vec<CommitInfo>, String>) {
-        match result {
-            Ok(commits) => self.mark_bubble(&commits),
-            Err(e) => self.set_status(format!(
+    /// The bubbles from [`App::bubbles_request`]: those read are marked
+    /// seen, in one write; a failed one is named in the status line.
+    pub(super) fn bubbles_loaded(&mut self, bubbles: Vec<LoadedBubble>) {
+        let mut commits = Vec::new();
+        let mut failed = None;
+        for (merge, result) in bubbles {
+            match result {
+                Ok(c) => commits.extend(c),
+                Err(e) => failed = Some((merge, e)),
+            }
+        }
+        if !commits.is_empty() {
+            match self.seen.mark_all(&commits) {
+                Ok(()) => self.restatus(),
+                Err(e) => self.set_status(format!("cannot write seen state: {e}")),
+            }
+        }
+        if let Some((merge, e)) = failed {
+            self.set_status(format!(
                 "cannot mark {}'s commits seen: {e}",
                 &merge[..merge.len().min(8)]
-            )),
-        }
-    }
-
-    /// Mark a merge's bubble (`commits`) seen.
-    pub(super) fn mark_bubble(&mut self, commits: &[CommitInfo]) {
-        if commits.is_empty() {
-            return;
-        }
-        match self.seen.mark_all(commits) {
-            Ok(()) => self.restatus(),
-            Err(e) => self.set_status(format!("cannot write seen state: {e}")),
+            ));
         }
     }
 

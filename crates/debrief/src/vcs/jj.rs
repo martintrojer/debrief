@@ -30,6 +30,10 @@ use super::{
 
 const LOG_TEMPLATE: &str = r#"commit_id ++ "\x1f" ++ change_id ++ "\x1f" ++ author.name() ++ "\x1f" ++ author.timestamp().format("%s") ++ "\x1f" ++ description.first_line() ++ "\x1f" ++ parents.map(|c| c.commit_id()).join(" ") ++ "\x1e""#;
 
+/// `commit parent parent...` lines.
+const GRAPH_TEMPLATE: &str =
+    r#"commit_id ++ " " ++ parents.map(|c| c.commit_id()).join(" ") ++ "\n""#;
+
 const STAT_TEMPLATE: &str = r#"author.name() ++ "\x1f" ++ author.email() ++ "\x1f" ++ author.timestamp().format("%s") ++ "\x1f" ++ description"#;
 
 /// A workspace-relative path as a fileset: the file, or everything under
@@ -330,6 +334,18 @@ impl Jj {
         log(&format!("({s}) & ({files} | {})", touched.join(" | ")))
     }
 
+    /// `template` over the ancestors of `merges` that are not ancestors of
+    /// the last one's first parent (jj lists children before parents).
+    fn batch_log(&self, merges: &[&str], template: &str) -> Result<String> {
+        let ids = merges.iter().map(|m| symbol(m));
+        let ids = ids.collect::<Result<Vec<_>>>()?;
+        let last = ids.last().context("no merges")?;
+        let rev = format!("--revisions=first_parent({last})..({})", ids.join(" | "));
+        let n = (super::BATCH_COMMITS + 1).to_string();
+        let args = ["log", "--no-graph", "-n", &n, "-T", template, &rev];
+        self.jj(&self.at_op()?, &args)
+    }
+
     /// Resolve a commit ID (or change ID) to exactly one full commit ID.
     fn resolve(&self, at_op: &str, id: &str) -> Result<String> {
         if id.is_empty() || !id.bytes().all(|b| b.is_ascii_alphanumeric()) {
@@ -470,6 +486,28 @@ impl Vcs for Jj {
         let limit = limit.to_string();
         let args = ["log", "--no-graph", "-n", &limit, "-T", LOG_TEMPLATE, &rev];
         parse_log(&self.jj(&self.at_op()?, &args)?)
+    }
+
+    fn merge_sizes(&self, merges: &[String]) -> Result<Vec<usize>> {
+        let sizes = super::in_batches(merges, |ids| {
+            let out = self.batch_log(ids, GRAPH_TEMPLATE)?;
+            Ok(super::sizes_in(&super::parse_graph(&out), ids))
+        });
+        let sizes = sizes.into_iter().zip(merges);
+        sizes
+            .map(|(n, m)| n.map_or_else(|| self.merge_size(m), Ok))
+            .collect()
+    }
+
+    fn bubbles(&self, merges: &[String], limit: usize) -> Vec<Result<Vec<CommitInfo>>> {
+        let bubbles = super::in_batches(merges, |ids| {
+            let log = parse_log(&self.batch_log(ids, LOG_TEMPLATE)?)?;
+            Ok(super::bubbles_in(&log, ids, limit))
+        });
+        let bubbles = bubbles.into_iter().zip(merges);
+        bubbles
+            .map(|(b, m)| b.map_or_else(|| self.bubble(m, limit), Ok))
+            .collect()
     }
 
     fn branches(&self) -> Result<Vec<String>> {

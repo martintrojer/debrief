@@ -325,6 +325,38 @@ fn merge_size_and_bubble_count_nested_commits() {
     check_bubbles_sizes(&*v, &bubbles_by_summary(&*v, BUBBLES));
 }
 
+/// Spine merges, all or a path's, take one jj call for all their sizes
+/// and one for their bubbles; nested ones are right too.
+#[test]
+fn batched_sizes_and_bubbles_match_each_merge_read_alone() {
+    if !have_jj() {
+        return;
+    }
+    let (e, [v, git]) = jj_and_git(&common::tangled(6, 14));
+    let spine = v.log_in(Some(BUBBLES), None, 1000, true).unwrap();
+    let merges = common::merge_ids(&spine);
+    let some = common::merge_ids(&v.log_in(Some(BUBBLES), Some("p"), 1000, true).unwrap());
+    let all = common::merge_ids(&v.log(Some(BUBBLES), 1000).unwrap());
+    assert!(1 < some.len() && some.len() < merges.len() && merges.len() < all.len());
+    for ids in [&merges, &some, &all] {
+        common::check_batched(&*v, ids);
+        assert_eq!(v.merge_sizes(ids).unwrap(), git.merge_sizes(ids).unwrap());
+    }
+    // jj's bubbles carry change IDs, as the marks need.
+    let bubbles = v.bubbles(&merges, 10);
+    let mut commits = bubbles.iter().flat_map(|b| b.as_ref().unwrap());
+    assert!(commits.all(|c| c.change.is_some()));
+    let jj = vcs::Jj::new(e.root.clone(), NO_SNAPSHOT);
+    for ids in [&merges, &some] {
+        let before = jj.jj_calls();
+        jj.merge_sizes(ids).unwrap();
+        assert!(jj.bubbles(ids, 10_000).iter().all(Result::is_ok));
+        assert_eq!(jj.jj_calls() - before, 2);
+    }
+    let bad = [merges[0].clone(), "@-".into()];
+    assert!(jj.merge_sizes(&bad).is_err(), "takes IDs");
+}
+
 #[test]
 fn spine_with_a_path_lists_merges_whose_bubble_touched_it() {
     if !have_jj() {

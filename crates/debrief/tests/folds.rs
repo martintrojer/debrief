@@ -98,7 +98,7 @@ fn settle_events(app: &mut App, rx: &mpsc::Receiver<AppEvent>, n: usize) -> Vec<
             AppEvent::FoldLoaded { .. } => "FoldLoaded",
             AppEvent::FoldPage { .. } => "FoldPage",
             AppEvent::MergeSizes { .. } => "MergeSizes",
-            AppEvent::BubbleLoaded { .. } => "BubbleLoaded",
+            AppEvent::BubblesLoaded(_) => "BubblesLoaded",
             _ => "other",
         });
         app.event(ev);
@@ -106,17 +106,15 @@ fn settle_events(app: &mut App, rx: &mpsc::Receiver<AppEvent>, n: usize) -> Vec<
     kinds
 }
 
-/// Give `app` an event sender and feed it the first run's bubble marks:
-/// one [`AppEvent::BubbleLoaded`] per listed merge (`merges`; 0 when the
-/// seen file existed).
+/// Give `app` an event sender and feed it a first run's bubble marks:
+/// one [`AppEvent::BubblesLoaded`] for all the listed merges (none when
+/// the seen file existed).
 #[track_caller]
-fn with_sender(app: &mut App, merges: usize) -> mpsc::Receiver<AppEvent> {
+fn with_sender(app: &mut App, first_run: bool) -> mpsc::Receiver<AppEvent> {
     let (tx, rx) = mpsc::channel();
     app.set_sender(tx);
-    assert_eq!(
-        settle_events(app, &rx, merges),
-        vec!["BubbleLoaded"; merges]
-    );
+    let n = usize::from(first_run);
+    assert_eq!(settle_events(app, &rx, n), vec!["BubblesLoaded"; n]);
     rx
 }
 
@@ -422,7 +420,7 @@ fn a_path_filter_narrows_the_spine_and_the_fold() {
 fn with_a_sender_folds_and_sizes_load_off_the_ui_thread() {
     let f = fixture();
     let mut app = f.app();
-    let rx = with_sender(&mut app, 4);
+    let rx = with_sender(&mut app, true);
     app.fold_open(0);
     assert_eq!(
         summaries(&app),
@@ -452,7 +450,7 @@ fn a_group_page_arrives_as_a_fold_page_event() {
     opts.limit = 2;
     let mut app = f.app_with(opts);
     // The first page of 2: the octopus and Merge n.
-    let rx = with_sender(&mut app, 2);
+    let rx = with_sender(&mut app, true);
     open_fold(&mut app, "Merge n");
     assert_eq!(
         settle_events(&mut app, &rx, 2),
@@ -468,7 +466,7 @@ fn a_group_page_arrives_as_a_fold_page_event() {
 fn a_stale_fold_loaded_leaves_the_live_request_pending() {
     let f = fixture();
     let mut app = f.app();
-    let rx = with_sender(&mut app, 4);
+    let rx = with_sender(&mut app, true);
     app.fold_open(0);
     let merge = app.rows()[0].info.commit.clone();
     // An answer to an older request (0: requests count from 1) is dropped
@@ -490,7 +488,7 @@ fn a_stale_fold_page_leaves_the_live_request_pending() {
     opts.limit = 2;
     let mut app = f.app_with(opts);
     // The first page of 2: the octopus and Merge n.
-    let rx = with_sender(&mut app, 2);
+    let rx = with_sender(&mut app, true);
     open_fold(&mut app, "Merge n");
     assert_eq!(
         settle_events(&mut app, &rx, 2),
@@ -523,7 +521,7 @@ fn a_path_requery_during_a_fold_load_ends_with_the_fold_loaded() {
     let mut opts = StartOptions::new(tmp.path().join("cache"));
     opts.config.view.stats = false;
     let mut app = open(&env.root, opts);
-    let rx = with_sender(&mut app, 4);
+    let rx = with_sender(&mut app, true);
     open_fold(&mut app, "Merge a");
     // The load's answer stays queued while the path changes.
     keys(&mut app, &format!("F{BUBBLES_SHARED}"));
@@ -636,7 +634,7 @@ fn not_status(
         .collect()
 }
 
-/// Feed the app every worker event until `n` [`AppEvent::BubbleLoaded`]
+/// Feed the app every worker event until `n` [`AppEvent::BubblesLoaded`]
 /// have landed (a diff's `Loaded` / `Highlighted` race them); each event
 /// has 20s to arrive.
 #[track_caller]
@@ -646,7 +644,7 @@ fn settle_bubbles(app: &mut App, rx: &mpsc::Receiver<AppEvent>, n: usize) {
         let ev = rx
             .recv_timeout(Duration::from_secs(20))
             .unwrap_or_else(|e| panic!("bubble {} of {n}: {e}", got + 1));
-        got += usize::from(matches!(ev, AppEvent::BubbleLoaded { .. }));
+        got += usize::from(matches!(ev, AppEvent::BubblesLoaded(_)));
         app.event(ev);
     }
 }
@@ -672,7 +670,7 @@ fn opening_the_octopus_marks_its_bubble_seen_inline_and_off_the_ui_thread() {
     let by = by_summary(&f.root, "HEAD");
     seen_before(&f.cache, &f.root, &spine(&f.root));
     let mut app = f.app();
-    let rx = with_sender(&mut app, 0);
+    let rx = with_sender(&mut app, false);
     app.goto_summary("Octopus x y z");
     press(&mut app, KeyCode::Enter);
     assert_eq!(
@@ -723,9 +721,47 @@ fn a_first_run_marks_every_listed_merges_bubble_once_it_has_a_sender() {
         app.seen().status(&by["x1"]) == Status::New,
         "start reads no bubble"
     );
-    // One BubbleLoaded per listed merge: the octopus, Merge n, b and a.
-    with_sender(&mut app, 4);
+    // One event for the octopus, Merge n, b and a.
+    with_sender(&mut app, true);
     assert_eq!(not_status(&app, &by, &all, Status::Seen), NONE);
+}
+
+#[test]
+fn a_bubble_that_cannot_be_read_is_named_and_the_others_are_marked() {
+    let f = fixture();
+    let by = by_summary(&f.root, "HEAD");
+    seen_before(&f.cache, &f.root, &spine(&f.root));
+    let mut app = f.app();
+    app.event(AppEvent::BubblesLoaded(vec![
+        ("a".repeat(40), Ok(vec![by["x1"].clone()])),
+        ("b".repeat(40), Err("gone".into())),
+        ("c".repeat(40), Ok(vec![by["n1"].clone()])),
+    ]));
+    assert_eq!(not_status(&app, &by, &["x1", "n1"], Status::Seen), NONE);
+    assert_eq!(app.status(), "cannot mark bbbbbbbb's commits seen: gone");
+}
+
+#[test]
+fn a_path_filtered_log_and_a_nested_fold_count_each_merge_as_it_is() {
+    let f = fixture();
+    let v = vcs::open(&f.root, vcs::OpenOptions::default()).unwrap();
+    let check = |app: &App, want: &[&str]| {
+        let merges = app.rows().iter().filter(|r| r.fold.is_some());
+        let mut listed = Vec::new();
+        for r in merges {
+            let size = v.merge_size(&r.info.commit).unwrap();
+            assert_eq!(r.fold.unwrap().size, Some(size), "{}", r.info.summary);
+            listed.push(r.info.summary.as_str());
+        }
+        assert_eq!(listed, want);
+    };
+    let mut opts = f.opts();
+    opts.path = Some(common::BUBBLES_SHARED.into());
+    check(&f.app_with(opts), &["Merge b", "Merge a"]);
+    let mut app = f.app();
+    app.folds_open_all();
+    let all = ["Octopus x y z", "Merge n", "Merge s", "Merge b", "Merge a"];
+    check(&app, &all);
 }
 
 #[test]
@@ -1300,21 +1336,10 @@ fn new_with_sender_reads_sizes_and_working_row_on_workers() {
             .all(|r| r.fold.is_none_or(|f| f.size.is_none()))
     );
     assert_eq!(app.working_row_index(), None);
-    // One MergeSizes, one WorkingRow, and a first run's bubble mark per
-    // listed merge (4).
-    let mut kinds = settle_events(&mut app, &rx, 6);
+    // One MergeSizes, one WorkingRow, and a first run's bubble marks.
+    let mut kinds = settle_events(&mut app, &rx, 3);
     kinds.sort_unstable();
-    assert_eq!(
-        kinds,
-        [
-            "BubbleLoaded",
-            "BubbleLoaded",
-            "BubbleLoaded",
-            "BubbleLoaded",
-            "MergeSizes",
-            "other"
-        ]
-    );
+    assert_eq!(kinds, ["BubblesLoaded", "MergeSizes", "other"]);
     assert_eq!(reads.get(), 0);
     let size = |s: &str| app.rows()[row(&app, s)].fold.unwrap().size;
     assert_eq!(size("Octopus x y z"), Some(3));

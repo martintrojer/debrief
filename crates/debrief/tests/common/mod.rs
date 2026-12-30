@@ -686,3 +686,102 @@ pub fn check_bubbles_path(
         .unwrap();
     assert_eq!(summaries(&fold), ["Merge s"]);
 }
+
+/// Commits for [`graph_repo`] tangling every merge shape: from `seed`,
+/// `n` steps on a spine, each a plain commit, a bubble of 1-3 commits, an
+/// octopus, a diamond (two merges sharing a side), a bubble with a nested
+/// merge, one off a base many merges back, or a merge of the spine into a
+/// long-lived branch that lands later.
+pub fn tangled(seed: u64, n: usize) -> Vec<(String, Vec<usize>, Vec<Change>)> {
+    let mut x = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+    let mut rand = |n: usize| {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        (x >> 33) as usize % n
+    };
+    let mut log: Vec<(String, Vec<usize>, Vec<Change>)> = Vec::new();
+    // Commit numbers count from 1; `p/` and `q/` files alternate.
+    let mut add = |parents: Vec<usize>| {
+        let i = log.len() + 1;
+        let file = format!("{}/{i}", if i.is_multiple_of(3) { "p" } else { "q" });
+        log.push((format!("c{i}"), parents, vec![w(&file, "x\n")]));
+        i
+    };
+    let mut spine = vec![add(vec![])];
+    let mut long = spine[0];
+    for _ in 0..n {
+        let tip = spine[spine.len() - 1];
+        let old = spine[spine.len() - 1 - rand(spine.len().min(12))];
+        let next = match rand(8) {
+            0 => add(vec![tip]),
+            1 => {
+                let mut side = tip;
+                for _ in 0..=rand(3) {
+                    side = add(vec![side]);
+                }
+                add(vec![tip, side])
+            }
+            2 => {
+                let arms: Vec<usize> = (0..2 + rand(3)).map(|_| add(vec![old])).collect();
+                add([vec![tip], arms].concat())
+            }
+            3 => {
+                let side = add(vec![old]);
+                let (a, b) = (add(vec![side]), add(vec![side]));
+                let first = add(vec![tip, a]);
+                add(vec![first, b])
+            }
+            4 => {
+                let (a, b) = (add(vec![old]), add(vec![tip]));
+                let nested = add(vec![a, b]);
+                let c = add(vec![nested]);
+                add(vec![tip, c])
+            }
+            5 => {
+                let side = add(vec![old]);
+                add(vec![tip, side])
+            }
+            6 => {
+                long = add(vec![long, tip]);
+                add(vec![tip])
+            }
+            _ => {
+                long = add(vec![long]);
+                let merge = add(vec![tip, long]);
+                add(vec![merge])
+            }
+        };
+        spine.push(next);
+    }
+    log
+}
+
+/// `v`'s batched sizes and bubbles of `merges` are the ones it reads merge
+/// by merge: the same commits, children before parents.
+#[track_caller]
+pub fn check_batched(v: &dyn vcs::Vcs, merges: &[String]) {
+    let one: Vec<usize> = merges.iter().map(|m| v.merge_size(m).unwrap()).collect();
+    assert_eq!(v.merge_sizes(merges).unwrap(), one);
+    let sorted = |mut b: Vec<vcs::CommitInfo>| {
+        b.sort_by(|a, b| a.commit.cmp(&b.commit));
+        b
+    };
+    for limit in [2, 10_000] {
+        let got = v.bubbles(merges, limit);
+        assert_eq!(got.len(), merges.len());
+        for (m, got) in merges.iter().zip(got) {
+            let got = got.unwrap();
+            for (i, c) in got.iter().enumerate() {
+                assert!(got[..i].iter().all(|n| !c.parents.contains(&n.commit)));
+            }
+            assert_eq!(sorted(got), sorted(v.bubble(m, limit).unwrap()), "{m}");
+        }
+    }
+}
+
+/// The IDs of the merges in `log`.
+pub fn merge_ids(log: &[vcs::CommitInfo]) -> Vec<String> {
+    let merges = log.iter().filter(|c| c.parents.len() > 1);
+    merges.map(|c| c.commit.clone()).collect()
+}

@@ -179,17 +179,17 @@ pub enum AppEvent {
         request: u64,
         result: Result<Vec<(String, usize)>, String>,
     },
-    /// Every commit `merge` brought in, to mark seen (opening a merge, or
-    /// the first run). Keyed by the merge, never stale: commit IDs stay
-    /// valid whatever the log shows now.
-    BubbleLoaded {
-        merge: String,
-        result: Result<Vec<CommitInfo>, String>,
-    },
+    /// Every commit some merges brought in, to mark seen (opening a merge,
+    /// or the first run's merges in one event). Never stale: commit IDs
+    /// stay valid whatever the log shows now.
+    BubblesLoaded(Vec<LoadedBubble>),
     /// The editor's cursor is on this line (1-based) of this absolute
     /// path (`--follow`; from the socket listener), at this time.
     EditorAt(PathBuf, usize, Instant),
 }
+
+/// A merge and every commit it brought in, or why they can't be read.
+pub type LoadedBubble = (String, Result<Vec<CommitInfo>, String>);
 
 /// `text` as one prompt line: each line break (`\r\n`, `\n`, `\r`) and
 /// tab becomes a space; other control characters are dropped.
@@ -433,7 +433,7 @@ impl App {
     /// [`App::new`] with the event sender already set: merge sizes, the
     /// working-copy row and a first run's bubble marks load on workers
     /// ([`AppEvent::MergeSizes`], [`AppEvent::WorkingRow`],
-    /// [`AppEvent::BubbleLoaded`]) instead of blocking construction.
+    /// [`AppEvent::BubblesLoaded`]) instead of blocking construction.
     /// Pair with [`run::run_with`] and the receiving end of `tx`.
     pub fn new_with_sender(
         vcs: Box<dyn Vcs>,
@@ -639,7 +639,7 @@ impl App {
                 result,
             } => self.fold_page_loaded(request, &merge, &parent, result),
             AppEvent::MergeSizes { request, result } => self.sizes_loaded(request, result),
-            AppEvent::BubbleLoaded { merge, result } => self.bubble_loaded(&merge, result),
+            AppEvent::BubblesLoaded(bubbles) => self.bubbles_loaded(bubbles),
             AppEvent::Mouse(m) => {
                 let now = Instant::now();
                 if m.kind != crossterm::event::MouseEventKind::Moved {
@@ -786,7 +786,7 @@ impl App {
     }
 
     /// Where watcher events go; call before [`App::start_watcher`]. A
-    /// first run's bubble marks start here (see [`AppEvent::BubbleLoaded`]);
+    /// first run's bubble marks start here (see [`AppEvent::BubblesLoaded`]);
     /// an app that never gets a sender leaves them unmarked.
     pub fn set_sender(&mut self, tx: Sender<AppEvent>) {
         self.sender = Some(tx);

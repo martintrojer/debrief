@@ -11,6 +11,7 @@ mod diff;
 mod git;
 mod jj;
 
+use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -343,6 +344,18 @@ pub trait Vcs {
     fn bubble(&self, _merge: &str, _limit: usize) -> Result<Vec<CommitInfo>> {
         Ok(Vec::new())
     }
+    /// [`Vcs::merge_size`] of each of `merges`, in order; the first
+    /// failure fails all. Backends answer a listing's merges from one
+    /// read, not one each.
+    fn merge_sizes(&self, merges: &[String]) -> Result<Vec<usize>> {
+        merges.iter().map(|m| self.merge_size(m)).collect()
+    }
+    /// [`Vcs::bubble`] of each of `merges`, in order, read as
+    /// [`Vcs::merge_sizes`] reads: the same commits, but a bubble's order
+    /// is only children before parents.
+    fn bubbles(&self, merges: &[String], limit: usize) -> Vec<Result<Vec<CommitInfo>>> {
+        merges.iter().map(|m| self.bubble(m, limit)).collect()
+    }
     /// git: [`Vcs::working_status`], `None` unless something under `path`
     /// (when given) is changed or untracked; the count is still the whole
     /// tree's. Others: [`Vcs::working_status`].
@@ -379,6 +392,164 @@ pub trait Vcs {
     /// The message, author and per-file line counts of `commit` (same
     /// IDs as [`Vcs::show`]; merges against the first parent).
     fn stat(&self, commit: &str) -> Result<CommitStat>;
+}
+
+/// Merges per batched listing, so the command line stays a sane size.
+const BATCH_MERGES: usize = 200;
+
+/// Commits read per batched listing. Merges spread wider than this (a
+/// path filter on a huge history) are read one by one.
+const BATCH_COMMITS: usize = 100_000;
+
+/// Read `merges` in batches: `read` lists one batch and answers the merges
+/// it can ([`brought_in`]). The rest are asked again among themselves
+/// while that answers several at once (each arm of an octopus is a chain
+/// of its own). `None`: the caller reads that merge alone.
+fn in_batches<T>(
+    merges: &[String],
+    read: impl Fn(&[&str]) -> Result<Vec<Option<T>>>,
+) -> Vec<Option<T>> {
+    let mut out: Vec<Option<T>> = merges.iter().map(|_| None).collect();
+    for start in (0..merges.len()).step_by(BATCH_MERGES) {
+        let end = merges.len().min(start + BATCH_MERGES);
+        let mut todo: Vec<usize> = (start..end).collect();
+        while todo.len() > 1 {
+            let ids: Vec<&str> = todo.iter().map(|&i| merges[i].as_str()).collect();
+            // A failed batch is not an error yet: reading the merges one
+            // by one says which of them fails.
+            let Ok(got) = read(&ids) else { break };
+            for (&i, r) in todo.iter().zip(got) {
+                out[i] = r;
+            }
+            let asked = todo.len();
+            todo.retain(|&i| out[i].is_none());
+            if asked - todo.len() < 2 {
+                break;
+            }
+        }
+    }
+    out
+}
+
+/// Which of `rows` each of `merges` brought in, as [`Vcs::merge_size`]
+/// counts them: `hit(merge index, row index)` per commit, in row order.
+///
+/// `rows` (ID, parents; children before parents) are the ancestors of
+/// `merges` that are not ancestors of `base`, the last merge's first
+/// parent. A merge's bubble (its ancestors less its first parent's) lies
+/// within them exactly when `base` is an ancestor of its first parent (or
+/// is it): always on one first-parent chain listed newest first, whatever
+/// a path filter left out of the list. The returned flags say for which
+/// merges that holds; the hits of the others mean nothing.
+fn brought_in(
+    rows: &[(&str, Vec<&str>)],
+    merges: &[&str],
+    mut hit: impl FnMut(usize, usize),
+) -> Vec<bool> {
+    let none = vec![false; merges.len()];
+    let at: HashMap<&str, usize> = rows.iter().enumerate().map(|(i, r)| (r.0, i)).collect();
+    let first_parent = |m: &str| rows[*at.get(m)?].1.first().copied();
+    let Some(base) = merges.last().and_then(|m| first_parent(m)) else {
+        return none;
+    };
+    // Per row, two bit sets over `merges`: those it is an ancestor of (or
+    // is), then those whose first parent it is an ancestor of (or is).
+    let words = merges.len().div_ceil(64);
+    let width = 2 * words;
+    let mut reach = vec![0u64; rows.len() * width];
+    // The merges whose first parent reaches `base`.
+    let mut based = vec![0u64; words];
+    for (j, m) in merges.iter().enumerate() {
+        let (word, bit) = (j / 64, 1u64 << (j % 64));
+        let Some(p) = first_parent(m) else { continue };
+        reach[at[m] * width + word] |= bit;
+        if p == base {
+            based[word] |= bit;
+        } else if let Some(&p) = at.get(p) {
+            reach[p * width + words + word] |= bit;
+        }
+    }
+    for (i, (id, parents)) in rows.iter().enumerate() {
+        let (done, rest) = reach.split_at_mut((i + 1) * width);
+        let row = &done[i * width..];
+        for w in 0..words {
+            let mut new = row[w] & !row[words + w];
+            while new != 0 {
+                let j = w * 64 + new.trailing_zeros() as usize;
+                new &= new - 1;
+                if merges[j] != *id {
+                    hit(j, i);
+                }
+            }
+        }
+        for p in parents {
+            if *p == base {
+                for (b, r) in based.iter_mut().zip(&row[words..]) {
+                    *b |= r;
+                }
+            } else if let Some(&p) = at.get(p) {
+                // Not children first: the sets above would be incomplete.
+                let Some(p) = p.checked_sub(i + 1) else {
+                    return none;
+                };
+                for (b, r) in rest[p * width..][..width].iter_mut().zip(row) {
+                    *b |= r;
+                }
+            }
+        }
+    }
+    (0..merges.len())
+        .map(|j| based[j / 64] & (1 << (j % 64)) != 0)
+        .collect()
+}
+
+/// The sizes of `merges` in a listing (see [`brought_in`]).
+fn sizes_in(rows: &[(&str, Vec<&str>)], merges: &[&str]) -> Vec<Option<usize>> {
+    if rows.len() > BATCH_COMMITS {
+        return vec![None; merges.len()];
+    }
+    let mut sizes = vec![0; merges.len()];
+    let known = brought_in(rows, merges, |j, _| sizes[j] += 1);
+    let sizes = sizes.into_iter().zip(known);
+    sizes.map(|(n, known)| known.then_some(n)).collect()
+}
+
+/// The bubbles of `merges` in a listing (see [`brought_in`]). One over
+/// `limit` is `None`: which commits the limit keeps is the backend's order.
+fn bubbles_in(log: &[CommitInfo], merges: &[&str], limit: usize) -> Vec<Option<Vec<CommitInfo>>> {
+    if log.len() > BATCH_COMMITS {
+        return vec![None; merges.len()];
+    }
+    let rows: Vec<(&str, Vec<&str>)> = log
+        .iter()
+        .map(|c| {
+            let parents = c.parents.iter().map(String::as_str).collect();
+            (c.commit.as_str(), parents)
+        })
+        .collect();
+    let mut bubbles: Vec<Vec<usize>> = vec![Vec::new(); merges.len()];
+    let known = brought_in(&rows, merges, |j, i| {
+        // One over the limit is enough to know.
+        if bubbles[j].len() <= limit {
+            bubbles[j].push(i);
+        }
+    });
+    let bubbles = bubbles.into_iter().zip(known);
+    bubbles
+        .map(|(b, known)| {
+            (known && b.len() <= limit).then(|| b.into_iter().map(|i| log[i].clone()).collect())
+        })
+        .collect()
+}
+
+/// The rows of a listing of `commit parent parent...` lines.
+fn parse_graph(out: &str) -> Vec<(&str, Vec<&str>)> {
+    out.lines()
+        .filter_map(|l| {
+            let mut ids = l.split_whitespace();
+            Some((ids.next()?, ids.collect()))
+        })
+        .collect()
 }
 
 /// Find the repository holding `path`: the nearest directory with `.jj`
@@ -531,5 +702,57 @@ mod tests {
         assert_eq!(resolve_git_program(None, "/opt/git"), "/opt/git");
         assert_eq!(resolve_git_program(env("/env/git"), "/opt/git"), "/env/git");
         assert_eq!(resolve_git_program(env(""), "/opt/git"), "/opt/git");
+    }
+
+    /// `id parent parent...` lines, and the sizes of `merges` in them.
+    fn sizes(graph: &str, merges: &[&str]) -> Vec<Option<usize>> {
+        sizes_in(&parse_graph(graph), merges)
+    }
+
+    #[test]
+    fn a_listing_answers_the_merges_whose_first_parent_reaches_its_base() {
+        // Spine o m2 s m1 base; m2 brings n (merging n1, n2 off s); o is
+        // an octopus of x, y; y comes from m1's side a.
+        let graph = "o m2 x y\nx m2\ny a\nm2 s n\nn n1 n2\nn1 s\nn2 s\ns m1\n\
+                     m1 base a\na old\n";
+        assert_eq!(
+            sizes(graph, &["o", "m2", "m1"]),
+            [Some(2), Some(3), Some(1)],
+            "a is m1's, not o's"
+        );
+        // Merges left out of the list change nothing.
+        assert_eq!(sizes(graph, &["o", "m1"]), [Some(2), Some(1)]);
+        assert_eq!(sizes(graph, &["n", "m1"]), [Some(1), Some(1)]);
+        assert_eq!(sizes(graph, &["m1", "m1"]), [Some(1), Some(1)]);
+        // `side`'s first parent is not above `base`: its bubble may reach
+        // below the listing.
+        let graph = format!("side a s\n{graph}");
+        assert_eq!(sizes(&graph, &["side", "m1"]), [None, Some(1)]);
+    }
+
+    #[test]
+    fn a_listing_it_cannot_trust_answers_nothing() {
+        assert_eq!(sizes("", &["m"]), [None]);
+        assert_eq!(sizes("m\n", &["m"]), [None], "no parent");
+        // A parent before its child.
+        assert_eq!(sizes("a b\nm b a\n", &["m"]), [None]);
+        assert_eq!(sizes("m b a\na b\n", &["m"]), [Some(1)]);
+        // Over the cap the listing is cut.
+        let mut graph = String::from("m b c0\n");
+        for i in 0..BATCH_COMMITS {
+            graph += &format!("c{i} c{}\n", i + 1);
+        }
+        assert_eq!(sizes(&graph, &["m"]), [None]);
+    }
+
+    #[test]
+    fn more_than_64_merges_are_counted_in_one_listing() {
+        let mut graph = String::new();
+        for i in (0..150).rev() {
+            graph += &format!("m{} m{i} s{i}\ns{i} m{i}\n", i + 1);
+        }
+        let ids: Vec<String> = (1..=150).rev().map(|i| format!("m{i}")).collect();
+        let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
+        assert_eq!(sizes(&graph, &ids), vec![Some(1); 150]);
     }
 }

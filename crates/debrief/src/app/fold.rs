@@ -820,20 +820,17 @@ impl App {
                 );
                 std::thread::spawn(move || {
                     let result = crate::vcs::reopen(&root, opts, pin)
-                        .and_then(|v| {
-                            ids.into_iter()
-                                .map(|id| v.merge_size(&id).map(|n| (id, n)))
-                                .collect()
-                        })
+                        .and_then(|v| v.merge_sizes(&ids))
+                        .map(|sizes| ids.into_iter().zip(sizes).collect())
                         .map_err(|e| format!("{e:#}"));
                     let _ = tx.send(AppEvent::MergeSizes { request, result });
                 });
             }
             None => {
-                let result = ids
-                    .into_iter()
-                    .map(|id| self.vcs.merge_size(&id).map(|n| (id, n)))
-                    .collect::<anyhow::Result<Vec<_>>>()
+                let result = self
+                    .vcs
+                    .merge_sizes(&ids)
+                    .map(|sizes| ids.into_iter().zip(sizes).collect())
                     .map_err(|e| format!("{e:#}"));
                 self.sizes_loaded(request, result);
             }

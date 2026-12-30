@@ -143,14 +143,14 @@ impl Git {
     }
 
     /// `git log` of `revs` (each one argv element after
-    /// `--end-of-options`), newest first, narrowed to `path`;
-    /// `first_parent` walks first parents only.
+    /// `--end-of-options`), newest first, narrowed to `path`, with the
+    /// extra `flags`.
     fn log_revs(
         &self,
         revs: &[&str],
         path: Option<&str>,
         limit: usize,
-        first_parent: bool,
+        flags: &[&str],
     ) -> Result<Vec<CommitInfo>> {
         let limit = limit.to_string();
         let spec = path.map(pathspec);
@@ -162,9 +162,7 @@ impl Git {
             "-n",
             &limit,
         ];
-        if first_parent {
-            args.push("--first-parent");
-        }
+        args.extend_from_slice(flags);
         args.push("--end-of-options");
         args.extend_from_slice(revs);
         args.push("--");
@@ -279,6 +277,12 @@ fn pathspec(path: &str) -> String {
     format!(":(top,literal){path}")
 }
 
+/// What a batched listing of `merges` leaves out: the ancestors of the
+/// last one's first parent.
+fn batch_base(merges: &[&str]) -> String {
+    merges.last().map(|m| format!("^{m}^1")).unwrap_or_default()
+}
+
 /// `-U<n>` for a full-file diff; nothing (git's default) for hunks.
 fn context_flag(context: DiffContext) -> Option<String> {
     (context == DiffContext::Full).then(|| format!("-U{FULL_CONTEXT}"))
@@ -325,7 +329,8 @@ impl Vcs for Git {
     ) -> Result<Vec<CommitInfo>> {
         // Before the first commit the default log is empty; a named
         // revision still has to exist.
-        match self.log_revs(&[revset.unwrap_or("HEAD")], path, limit, spine) {
+        let flags: &[&str] = if spine { &["--first-parent"] } else { &[] };
+        match self.log_revs(&[revset.unwrap_or("HEAD")], path, limit, flags) {
             // Only a failure needs the extra look: a real error stays one.
             Err(_) if revset.is_none() && self.head().is_none() => Ok(Vec::new()),
             r => r,
@@ -341,7 +346,7 @@ impl Vcs for Git {
     ) -> Result<Vec<CommitInfo>> {
         // `^x`, not `--not x`: after --end-of-options that is a revision.
         let base = format!("^{merge}^1");
-        self.log_revs(&[parent, &base], path, limit, true)
+        self.log_revs(&[parent, &base], path, limit, &["--first-parent"])
     }
 
     fn merge_size(&self, merge: &str) -> Result<usize> {
@@ -365,10 +370,41 @@ impl Vcs for Git {
     fn bubble(&self, merge: &str, limit: usize) -> Result<Vec<CommitInfo>> {
         let id = self.resolve(merge)?;
         let base = format!("^{id}^1");
-        let mut log = self.log_revs(&[&id, &base], None, limit.saturating_add(1), false)?;
+        let mut log = self.log_revs(&[&id, &base], None, limit.saturating_add(1), &[])?;
         log.retain(|c| c.commit != id);
         log.truncate(limit);
         Ok(log)
+    }
+
+    fn merge_sizes(&self, merges: &[String]) -> Result<Vec<usize>> {
+        let limit = (super::BATCH_COMMITS + 1).to_string();
+        let sizes = super::in_batches(merges, |ids| {
+            let base = batch_base(ids);
+            let mut args = vec!["rev-list", "--parents", "--topo-order", "-n", &limit];
+            args.push("--end-of-options");
+            args.extend_from_slice(ids);
+            args.extend([&base, "--"]);
+            let out = self.git(&args)?;
+            Ok(super::sizes_in(&super::parse_graph(&out), ids))
+        });
+        let sizes = sizes.into_iter().zip(merges);
+        sizes
+            .map(|(n, m)| n.map_or_else(|| self.merge_size(m), Ok))
+            .collect()
+    }
+
+    fn bubbles(&self, merges: &[String], limit: usize) -> Vec<Result<Vec<CommitInfo>>> {
+        let bubbles = super::in_batches(merges, |ids| {
+            let base = batch_base(ids);
+            let mut revs = ids.to_vec();
+            revs.push(&base);
+            let log = self.log_revs(&revs, None, super::BATCH_COMMITS + 1, &["--topo-order"])?;
+            Ok(super::bubbles_in(&log, ids, limit))
+        });
+        let bubbles = bubbles.into_iter().zip(merges);
+        bubbles
+            .map(|(b, m)| b.map_or_else(|| self.bubble(m, limit), Ok))
+            .collect()
     }
 
     fn branches(&self) -> Result<Vec<String>> {

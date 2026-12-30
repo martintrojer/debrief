@@ -20,6 +20,7 @@ use unicode_width::UnicodeWidthChar;
 
 use super::commit::{RowKind, file_path};
 use super::{App, DiffRow, Mode};
+use crate::session::WORKING;
 use crate::vcs::LineKind;
 
 /// The gutter marker.
@@ -49,6 +50,17 @@ pub(super) fn made_on(c: &Comment, commit: &str, working: bool, base: Option<&st
         Some(rev) if rev.commit == commit => true,
         Some(rev) => working && c.side == Some(Side::Old) && base == Some(rev.commit.as_str()),
     }
+}
+
+/// The commits `c` was made on, as [`made_on`] has it (the working copy
+/// is [`WORKING`]): its own, and for a removed line of the working copy's
+/// base `base` the working copy too.
+pub(super) fn made_on_keys<'a>(c: &'a Comment, base: Option<&str>) -> [Option<&'a str>; 2] {
+    let Some(rev) = &c.rev else {
+        return [Some(WORKING), None];
+    };
+    let on_base = c.side == Some(Side::Old) && base == Some(rev.commit.as_str());
+    [Some(&rev.commit), on_base.then_some(WORKING)]
 }
 
 impl App {
@@ -87,7 +99,7 @@ impl App {
     }
 
     /// Comments made on the displayed commit.
-    fn comments_here(&self) -> Vec<&Comment> {
+    pub(crate) fn comments_here(&self) -> Vec<&Comment> {
         let (Some(r), Some(id)) = (&self.review, self.commit_id()) else {
             return Vec::new();
         };
@@ -146,6 +158,18 @@ impl App {
         n.is_some_and(|n| (c.lines.0..=c.lines.1).contains(&n))
     }
 
+    /// Whether any of `cs` marks row `row` of `rows` (see
+    /// [`App::row_in_side`]). Drawing asks this of the rows it paints only.
+    pub(crate) fn row_marked(
+        &self,
+        rows: &[DiffRow],
+        side: Option<Side>,
+        row: usize,
+        cs: &[&Comment],
+    ) -> bool {
+        cs.iter().any(|c| self.row_in_side(rows, side, row, c))
+    }
+
     /// Comments on the displayed commit that cover diff row `row`.
     pub fn comments_at(&self, row: usize) -> Vec<&Comment> {
         self.comments_here()
@@ -160,8 +184,9 @@ impl App {
         if cs.is_empty() {
             return Vec::new();
         }
-        (0..self.commit_rows().len())
-            .filter(|&r| cs.iter().any(|c| self.row_in(r, c)))
+        let (rows, side) = (self.commit_rows(), self.split_side());
+        (0..rows.len())
+            .filter(|&r| self.row_marked(rows, side, r, &cs))
             .collect()
     }
 
@@ -173,7 +198,7 @@ impl App {
             return Vec::new();
         }
         (0..rows.len())
-            .filter(|&r| cs.iter().any(|c| self.row_in_side(rows, Some(side), r, c)))
+            .filter(|&r| self.row_marked(rows, Some(side), r, &cs))
             .collect()
     }
 

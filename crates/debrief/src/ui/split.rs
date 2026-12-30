@@ -26,7 +26,7 @@ pub(super) fn draw(frame: &mut Frame, app: &App, area: Rect) {
     let cur = app.commit_cursor();
     let focused = app.focus() == Focus::Diff || app.mode() != Mode::Normal;
     let sel = app.selection_rows().or(app.comment_rows());
-    let marks = app.review_gutter();
+    let comments = app.comments_here();
     let pane = |side: Side| {
         let on = side == mine;
         Pane {
@@ -36,12 +36,7 @@ pub(super) fn draw(frame: &mut Frame, app: &App, area: Rect) {
             cursor: on.then_some(cur.row),
             caret: (on && focused).then_some(cur),
             sel: sel.filter(|_| on),
-            marks,
-            marked: if marks > 0 {
-                app.split_marked_rows(side)
-            } else {
-                Vec::new()
-            },
+            comments: &comments,
             gutter: Box::new(move |r: &DiffRow| {
                 let n = diff_line(app, r).and_then(|l| match side {
                     Side::Old => l.old,

@@ -804,7 +804,7 @@ impl App {
 
     /// Watch the repository and send [`AppEvent::Reload`] on changes; for
     /// git also the working tree, sending [`AppEvent::WorkingChanged`].
-    /// Like [`App::start_watcher`], but the git/jj calls, ignore-rule walk
+    /// Like [`App::start_watcher`], but the git/jj calls, ignore-rule build
     /// and recursive registration run on a worker thread. The watchers
     /// arrive as [`AppEvent::WatchersStarted`]; a failure shows as
     /// "live reload off". If the app is gone first, they drop on the worker.

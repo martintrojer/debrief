@@ -119,6 +119,8 @@ pub enum AppEvent {
     Reload,
     /// git: a file in the working tree changed (from the tree watcher).
     WorkingChanged,
+    /// jj: the snapshot worker finished updating the working copy.
+    JjSnapshotFinished(Result<(), String>),
     /// The watchers built by [`App::start_watcher_async`] (or why not).
     WatchersStarted(watch::WatchersReady),
     /// A commit's diff from the loader thread, tagged with its request.
@@ -321,6 +323,8 @@ pub struct App {
     /// Terminal size (columns, rows).
     size: (u16, u16),
     sender: Option<Sender<AppEvent>>,
+    /// An in-flight jj snapshot.
+    jj_snapshot_pending: Option<log::JjSnapshot>,
     watcher: Option<watch::RepoWatcher>,
     /// git: the working-tree watcher.
     tree_watcher: Option<watch::RepoWatcher>,
@@ -330,8 +334,7 @@ pub struct App {
     working_request: u64,
     /// `[view] follow_working`: the request of the follow load in flight.
     follow_request: Option<u64>,
-    /// `[view] follow_working`: a tree change waits for V or the comment
-    /// box to close.
+    /// A working-copy update waits for V or the comment box to close.
     follow_stale: bool,
     /// Editor updates are dropped until then (a key, click or paste).
     editor_quiet_until: Option<Instant>,
@@ -437,8 +440,8 @@ impl App {
         Self::build(vcs, opts, None)
     }
 
-    /// [`App::new`] with the event sender already set: merge sizes, the
-    /// working-copy row and a first run's bubble marks load on workers
+    /// [`App::new`] with the event sender already set: jj snapshots, merge
+    /// sizes, git's working-copy row and first-run bubble marks run on workers
     /// ([`AppEvent::MergeSizes`], [`AppEvent::WorkingRow`],
     /// [`AppEvent::BubblesLoaded`]) instead of blocking construction.
     /// Pair with [`run::run_with`] and the receiving end of `tx`.
@@ -495,6 +498,7 @@ impl App {
             clue: clue::ClueState::default(),
             size: (80, 24),
             sender,
+            jj_snapshot_pending: None,
             watcher: None,
             tree_watcher: None,
             working: None,
@@ -555,50 +559,70 @@ impl App {
         if !errors.is_empty() {
             app.status = errors.join("; ");
         }
-        // One refresh and one branch read: `branch_start` reads jj state
-        // after the snapshot, and has just read what `load` would re-read.
-        app.refresh(true);
-        app.branch_start()?;
-        let commits = app.load_refreshed()?;
-        if app.seen.is_fresh() {
+        // Pin jj's first reads before a worker can change the operation.
+        let snapshot_in_background = app.sender.is_some() && app.jj_snapshots();
+        app.refresh(!snapshot_in_background);
+        // Divergent heads have no read-only pin. The worker can reconcile
+        // them before the first log read.
+        let seen_change = if !snapshot_in_background || app.vcs.pinned_op().is_some() {
+            app.start_log()?
+        } else {
+            None
+        };
+        if snapshot_in_background {
+            app.request_jj_snapshot(log::JjSnapshot::first_run(seen_change));
+        }
+        Ok(app)
+    }
+
+    fn start_log(&mut self) -> anyhow::Result<Option<String>> {
+        use anyhow::Context;
+        self.branch_start()?;
+        let commits = self.load_refreshed()?;
+        let mut seen_change = None;
+        if self.seen.is_fresh() {
             // The first run marks what it lists seen and, under a path
             // filter, the unfiltered log's first page too, so a later
             // unfiltered run starts caught up.
             let mut all = commits.clone();
-            if app.opts.path.is_some() {
-                let spine = app.folding();
-                let q = app.query.as_deref();
-                all.extend(app.vcs.log_in(q, None, app.opts.limit, spine)?);
+            if self.opts.path.is_some() {
+                let spine = self.folding();
+                let q = self.query.as_deref();
+                all.extend(self.vcs.log_in(q, None, self.opts.limit, spine)?);
             }
-            app.seen.mark_all(&all).context("cannot write seen state")?;
+            self.seen
+                .mark_all(&all)
+                .context("cannot write seen state")?;
+            seen_change = self.working_commit.as_ref().and_then(|id| {
+                all.iter()
+                    .find(|c| c.commit == *id)
+                    .and_then(|c| c.change.clone())
+            });
             // Folded, the listed merges' bubbles are not listed: they are
             // marked too, so old folds don't show new once loaded. That
-            // is a read per merge, left to the worker once there is a
-            // sender ([`App::set_sender`]): App::new has none in the
-            // binary, and start must not wait on them.
-            if app.folds_shown() {
+            // is a read per merge, left to a worker once there is a
+            // sender ([`App::set_sender`]).
+            if self.folds_shown() {
                 let mut due: Vec<String> = Vec::new();
                 for c in all.iter().filter(|c| c.parents.len() > 1) {
                     if !due.contains(&c.commit) {
                         due.push(c.commit.clone());
                     }
                 }
-                app.bubbles_due = due;
+                self.bubbles_due = due;
             }
         }
-        app.set_rows(commits);
-        let first_unseen = app.first_unseen();
-        app.cursor = first_unseen.unwrap_or(0);
-        if app.working_pending() && first_unseen.is_none() {
-            app.startup_working_request = Some(app.working_request);
+        self.set_rows(commits);
+        let first_unseen = self.first_unseen();
+        self.cursor = first_unseen.unwrap_or(0);
+        if self.working_pending() && first_unseen.is_none() {
+            self.startup_working_request = Some(self.working_request);
         }
-        let due = std::mem::take(&mut app.bubbles_due);
-        if app.sender.is_some() {
-            app.bubbles_request(due);
-        } else {
-            app.bubbles_due = due;
+        if self.sender.is_some() {
+            let due = std::mem::take(&mut self.bubbles_due);
+            self.bubbles_request(due);
         }
-        Ok(app)
+        Ok(seen_change)
     }
 
     /// Feed one event.
@@ -628,6 +652,7 @@ impl App {
                 self.reload(false);
             }
             AppEvent::WorkingChanged => self.working_changed(),
+            AppEvent::JjSnapshotFinished(result) => self.jj_snapshot_finished(result),
             AppEvent::WatchersStarted(ready) => self.watchers_started(&ready),
             AppEvent::Loaded { request, result } => self.loaded(request, result),
             AppEvent::WorkingLoaded { request, result } => self.working_loaded(request, result),

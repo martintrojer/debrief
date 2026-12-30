@@ -1,11 +1,18 @@
 mod common;
 
+use std::sync::mpsc::{self, Receiver};
+use std::time::Duration;
+
 use common::{
     JjEnv as Env, assert_same, bubbles_by_summary, bubbles_repo, check_bubbles_groups,
-    check_bubbles_path, check_bubbles_sizes, check_bubbles_spine, graph_repo, have_jj, rm,
-    snapshot, summaries, summaries_of, w,
+    check_bubbles_path, check_bubbles_sizes, check_bubbles_spine, graph_repo, have_jj, keys, press,
+    rm, snapshot, summaries, summaries_of, w,
 };
+use crossterm::event::KeyCode;
+use debrief::app::{App, AppEvent, Mode, RowKind, Screen, StartOptions};
+use debrief::seen::{Seen, Status};
 use debrief::vcs::{self, Context, Kind, LineKind, OpenOptions, Vcs};
+use debrief_review::Side;
 
 /// The strict read-only tests open without snapshots.
 const NO_SNAPSHOT: OpenOptions = OpenOptions { snapshot: false };
@@ -181,12 +188,7 @@ fn log_and_show_do_not_write() {
     assert_eq!(e.op_count(), ops);
 }
 
-#[test]
-fn divergent_op_heads_are_left_alone() {
-    if !have_jj() {
-        return;
-    }
-    let e = sample();
+fn diverge_op_heads(e: &Env) {
     let op = e
         .jj(&[
             "--ignore-working-copy",
@@ -212,8 +214,17 @@ fn divergent_op_heads_are_left_alone() {
             m,
         ]);
     }
+    assert_eq!(e.op_heads().len(), 2, "expected divergent op heads");
+}
+
+#[test]
+fn divergent_op_heads_are_left_alone() {
+    if !have_jj() {
+        return;
+    }
+    let e = sample();
+    diverge_op_heads(&e);
     let heads = e.op_heads();
-    assert_eq!(heads.len(), 2, "expected divergent op heads");
     let before = snapshot(&e.root.join(".jj"));
     let v = vcs::open(&e.root, NO_SNAPSHOT).unwrap();
     // We refuse rather than let jj merge (or lock) the op heads.
@@ -225,6 +236,511 @@ fn divergent_op_heads_are_left_alone() {
     );
     assert_eq!(e.op_heads(), heads);
     assert_same(&before, &snapshot(&e.root.join(".jj")));
+}
+
+#[test]
+fn interactive_startup_loads_the_log_after_reconciling_op_heads() {
+    if !have_jj() {
+        return;
+    }
+    let e = sample();
+    diverge_op_heads(&e);
+    let v = vcs::open(&e.root, OpenOptions::default()).unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let opts = StartOptions::new(e.root.parent().unwrap().join("cache"));
+    let mut app = App::new_with_sender(v, opts, tx).expect("startup while the heads diverge");
+    assert!(app.rows().is_empty(), "no readable pin at startup");
+    app.event(rx.recv_timeout(std::time::Duration::from_secs(10)).unwrap());
+    assert_eq!(e.op_heads().len(), 1);
+    assert_eq!(app.working_row_index(), Some(0));
+    assert!(app.rows().iter().any(|r| r.info.summary == "first"));
+}
+
+fn interactive(e: &Env, path: Option<&str>) -> (App, Receiver<AppEvent>) {
+    let mut opts = StartOptions::new(e.root.parent().unwrap().join("cache"));
+    opts.path = path.map(str::to_string);
+    opts.config.render.highlight = false;
+    opts.config.view.stats = false;
+    let (tx, rx) = mpsc::channel();
+    let v = vcs::open(&e.root, OpenOptions::default()).unwrap();
+    (App::new_with_sender(v, opts, tx).unwrap(), rx)
+}
+
+fn receive(rx: &Receiver<AppEvent>) -> AppEvent {
+    let event = rx.recv_timeout(Duration::from_secs(10)).unwrap();
+    match &event {
+        AppEvent::JjSnapshotFinished(Ok(())) | AppEvent::Loaded { result: Ok(_), .. } => event,
+        _ => panic!("unexpected worker event: {event:?}"),
+    }
+}
+
+fn snapshot_finished(rx: &Receiver<AppEvent>) -> AppEvent {
+    let event = receive(rx);
+    assert!(
+        matches!(event, AppEvent::JjSnapshotFinished(_)),
+        "{event:?}"
+    );
+    event
+}
+
+fn open_at(app: &mut App, rx: &Receiver<AppEvent>) {
+    keys(app, "gg");
+    assert_eq!(app.working_row_index(), Some(app.cursor()));
+    press(app, KeyCode::Enter);
+    // Enter queues one snapshot and one diff load. Neither changes this clean pin.
+    for _ in 0..2 {
+        app.event(receive(rx));
+    }
+    assert!(!app.commit_loading());
+}
+
+#[test]
+fn jj_external_new_keeps_the_open_commit_on_reload() {
+    if !have_jj() {
+        return;
+    }
+    let e = sample();
+    e.write("a.txt", "old working diff\n");
+    e.jj(&["--quiet", "describe", "-m", "open change"]);
+    let (mut app, rx) = interactive(&e, None);
+    app.event(snapshot_finished(&rx));
+    open_at(&mut app, &rx);
+    let opened = app.commit_id().unwrap().to_string();
+    // The snapshot finished, but a newer external op lands first.
+    keys(&mut app, "r");
+    let snapshot = snapshot_finished(&rx);
+    e.jj(&["--quiet", "new", "-m", "new working change"]);
+    app.event(AppEvent::Reload);
+    let at = app.working_row_index().unwrap();
+    assert_eq!(app.rows()[at].info.summary, "new working change");
+    assert!(!app.commit_loading(), "the open diff stays in place");
+    app.event(snapshot);
+    assert!(
+        !app.commit_loading(),
+        "the snapshot cannot follow another change"
+    );
+    assert_eq!(app.commit_id(), Some(opened.as_str()));
+    assert_eq!(app.commit_header().unwrap().1.text, "open change");
+    assert!(
+        app.commit_rows()
+            .iter()
+            .any(|r| r.text == "old working diff")
+    );
+    assert_eq!(app.rows()[at].status, Status::New);
+    press(&mut app, KeyCode::Esc);
+    assert_eq!(app.rows()[app.cursor()].info.commit, opened);
+}
+
+fn goto_line(app: &mut App, text: &str, kind: LineKind) {
+    let row = app
+        .commit_rows()
+        .iter()
+        .position(|r| r.text == text && r.kind == RowKind::Line(kind))
+        .unwrap_or_else(|| panic!("missing {kind:?} line {text:?}"));
+    keys(app, &format!("{}G", row + 1));
+}
+
+fn apply_updated_diff(app: &mut App, rx: &Receiver<AppEvent>) {
+    let event = receive(rx);
+    assert!(matches!(event, AppEvent::Loaded { .. }), "{event:?}");
+    app.event(event);
+    assert!(!app.commit_loading());
+}
+
+#[test]
+fn jj_snapshot_keeps_cursor_on_the_same_line_and_screen_row() {
+    if !have_jj() {
+        return;
+    }
+    let e = sample();
+    let original = format!("first\nsecond\nTARGET\n{}", "tail\n".repeat(30));
+    e.write("a.txt", &original);
+    e.jj(&["--quiet", "describe", "-m", "open change"]);
+    let (mut app, rx) = interactive(&e, None);
+    app.event(snapshot_finished(&rx));
+    open_at(&mut app, &rx);
+    goto_line(&mut app, "TARGET", LineKind::Added);
+    let old_row = app.commit_cursor().row;
+    let offset = old_row - app.commit_scroll().0;
+    assert!(offset > 0);
+
+    e.write(
+        "a.txt",
+        &format!("insert 1\ninsert 2\ninsert 3\n{original}"),
+    );
+    keys(&mut app, "r");
+    app.event(snapshot_finished(&rx));
+    apply_updated_diff(&mut app, &rx);
+
+    let row = app.commit_cursor().row;
+    assert_eq!(app.commit_rows()[row].text, "TARGET");
+    assert_eq!(row, old_row + 3);
+    assert_eq!(row - app.commit_scroll().0, offset);
+    assert_eq!(
+        app.rows()[app.working_row_index().unwrap()].status,
+        Status::Seen
+    );
+}
+
+#[test]
+fn jj_snapshot_preserves_cursor_moved_while_diff_loads() {
+    if !have_jj() {
+        return;
+    }
+    let e = sample();
+    e.write("a.txt", "first target\nsecond target\n");
+    e.jj(&["--quiet", "describe", "-m", "open change"]);
+    let (mut app, rx) = interactive(&e, None);
+    app.event(snapshot_finished(&rx));
+    open_at(&mut app, &rx);
+    goto_line(&mut app, "first target", LineKind::Added);
+
+    e.write("a.txt", "inserted\nfirst target\nsecond target\n");
+    keys(&mut app, "r");
+    app.event(snapshot_finished(&rx));
+    assert!(app.commit_loading());
+    goto_line(&mut app, "second target", LineKind::Added);
+
+    apply_updated_diff(&mut app, &rx);
+    assert_eq!(
+        app.commit_rows()[app.commit_cursor().row].text,
+        "second target"
+    );
+}
+
+#[test]
+fn jj_snapshot_does_not_jump_to_distant_repeated_text() {
+    if !have_jj() {
+        return;
+    }
+    let e = sample();
+    let rest = format!("{}TARGET\n", "tail\n".repeat(30));
+    e.write("a.txt", &format!("TARGET\n{rest}"));
+    e.jj(&["--quiet", "describe", "-m", "open change"]);
+    let (mut app, rx) = interactive(&e, None);
+    app.event(snapshot_finished(&rx));
+    open_at(&mut app, &rx);
+    goto_line(&mut app, "TARGET", LineKind::Added);
+
+    e.write("a.txt", &format!("EDITED\n{rest}"));
+    keys(&mut app, "r");
+    app.event(snapshot_finished(&rx));
+    apply_updated_diff(&mut app, &rx);
+
+    assert_eq!(app.commit_rows()[app.commit_cursor().row].text, "EDITED");
+}
+
+#[test]
+fn jj_snapshot_reports_when_the_working_commit_leaves_the_path_filter() {
+    if !have_jj() {
+        return;
+    }
+    let e = sample();
+    e.write("a.txt", "edited a\n");
+    e.jj(&["--quiet", "describe", "-m", "open change"]);
+    let (mut app, rx) = interactive(&e, Some("a.txt"));
+    app.event(snapshot_finished(&rx));
+    open_at(&mut app, &rx);
+
+    e.write("a.txt", "one\nTWO\n");
+    e.write("b.txt", "updated b\n");
+    keys(&mut app, "r");
+    app.event(snapshot_finished(&rx));
+
+    assert_eq!(app.working_row_index(), None);
+    let v = vcs::open(&e.root, NO_SNAPSHOT).unwrap();
+    let at = v.log(Some("@"), 1).unwrap().remove(0);
+    let cache = e.root.parent().unwrap().join("cache");
+    let status = Seen::open(&cache, &e.root).unwrap().status(&at);
+    assert_eq!(
+        (app.status(), status),
+        ("@ is not in the log", Status::Updated)
+    );
+}
+
+#[test]
+fn jj_snapshot_marks_the_new_working_commit_seen_on_first_run() {
+    if !have_jj() {
+        return;
+    }
+    let e = sample();
+    e.write("dirty.txt", "new contents\n");
+    let (mut app, rx) = interactive(&e, None);
+    let at = app.working_row_index().unwrap();
+    let old = app.rows()[at].info.commit.clone();
+    assert_eq!(app.rows()[at].status, Status::Seen);
+
+    app.event(snapshot_finished(&rx));
+    let row = &app.rows()[app.working_row_index().unwrap()];
+    assert_ne!(row.info.commit, old);
+    assert_eq!(row.status, Status::Seen);
+    let cache = e.root.parent().unwrap().join("cache");
+    assert_eq!(
+        Seen::open(&cache, &e.root).unwrap().status(&row.info),
+        Status::Seen
+    );
+
+    // On a later run, a rewrite of an unopened working copy stays updated.
+    e.write("dirty.txt", "another edit\n");
+    let (mut app, rx) = interactive(&e, None);
+    app.event(snapshot_finished(&rx));
+    assert_eq!(
+        app.rows()[app.working_row_index().unwrap()].status,
+        Status::Updated
+    );
+}
+
+#[test]
+fn jj_snapshot_marks_working_commit_outside_the_path_filter_seen_on_first_run() {
+    if !have_jj() {
+        return;
+    }
+    let e = sample();
+    let v = vcs::open(&e.root, NO_SNAPSHOT).unwrap();
+    let old = v.log(Some("@"), 1).unwrap().remove(0);
+    e.write("b.txt", "updated b\n");
+
+    let (mut app, rx) = interactive(&e, Some("a.txt"));
+    app.event(snapshot_finished(&rx));
+
+    assert_eq!(app.working_row_index(), None);
+    let v = vcs::open(&e.root, NO_SNAPSHOT).unwrap();
+    let at = v.log(Some("@"), 1).unwrap().remove(0);
+    assert_ne!(at.commit, old.commit);
+    let cache = e.root.parent().unwrap().join("cache");
+    assert_eq!(
+        Seen::open(&cache, &e.root).unwrap().status(&at),
+        Status::Seen
+    );
+}
+
+#[test]
+fn jj_enter_during_startup_snapshot_does_not_mark_post_startup_filtered_edit_seen() {
+    if !have_jj() {
+        return;
+    }
+    let e = sample();
+    e.write("a.txt", "filtered edit\n");
+    e.jj(&["status"]);
+    let (mut app, rx) = interactive(&e, Some("a.txt"));
+    let first = snapshot_finished(&rx);
+
+    // Press Enter while the startup snapshot event is still queued, then
+    // revert the filtered path and edit outside the filter before delivery.
+    keys(&mut app, "gg");
+    press(&mut app, KeyCode::Enter);
+    app.event(receive(&rx));
+    e.jj(&["restore", "a.txt"]);
+    e.write("b.txt", "post-startup outside filter\n");
+
+    app.event(first);
+    app.event(snapshot_finished(&rx));
+
+    let v = vcs::open(&e.root, NO_SNAPSHOT).unwrap();
+    let at = v.log(Some("@"), 1).unwrap().remove(0);
+    let cache = e.root.parent().unwrap().join("cache");
+    assert_eq!(
+        Seen::open(&cache, &e.root).unwrap().status(&at),
+        Status::Updated
+    );
+}
+
+#[test]
+fn jj_enter_marks_the_rewritten_commit_seen_after_closing_the_view() {
+    if !have_jj() {
+        return;
+    }
+    let e = sample();
+    let cache = e.root.parent().unwrap().join("cache");
+    let v = vcs::open(&e.root, NO_SNAPSHOT).unwrap();
+    let parent = v.log(Some("@-"), 1).unwrap().remove(0);
+    Seen::open(&cache, &e.root).unwrap().mark(&parent).unwrap();
+    let (mut app, rx) = interactive(&e, None);
+    app.event(snapshot_finished(&rx));
+    let at = app.working_row_index().unwrap();
+    let old = app.rows()[at].info.commit.clone();
+    assert_eq!(app.rows()[at].status, Status::New);
+
+    e.write("dirty.txt", "after Enter\n");
+    keys(&mut app, "gg");
+    press(&mut app, KeyCode::Enter);
+    assert_eq!(app.rows()[at].status, Status::Seen);
+    keys(&mut app, "q");
+    assert_eq!(app.screen(), Screen::Log);
+    // One snapshot and one diff load. The view is closed before either.
+    for _ in 0..2 {
+        app.event(receive(&rx));
+    }
+    let row = &app.rows()[app.working_row_index().unwrap()];
+    assert_ne!(row.info.commit, old);
+    assert_eq!(row.status, Status::Seen);
+    assert_eq!(
+        Seen::open(&cache, &e.root).unwrap().status(&row.info),
+        Status::Seen
+    );
+}
+
+#[test]
+fn jj_snapshot_during_selection_keeps_removed_line_commentable() {
+    if !have_jj() {
+        return;
+    }
+    let e = sample();
+    e.write("a.txt", "one\n");
+    e.jj(&["--quiet", "describe", "-m", "remove line"]);
+    let (mut app, rx) = interactive(&e, None);
+    app.event(snapshot_finished(&rx));
+    open_at(&mut app, &rx);
+    let old = app.commit_id().unwrap().to_string();
+    let base = app.rows()[app.working_row_index().unwrap()].info.parents[0].clone();
+    goto_line(&mut app, "TWO", LineKind::Removed);
+
+    e.write("b.txt", "rewritten\n");
+    keys(&mut app, "rV");
+    assert_eq!(app.mode(), Mode::Visual);
+    app.event(snapshot_finished(&rx));
+    let new = app.rows()[app.working_row_index().unwrap()]
+        .info
+        .commit
+        .clone();
+    assert_ne!(new, old);
+    assert_eq!(app.commit_id(), Some(old.as_str()));
+
+    keys(&mut app, "c");
+    assert_eq!(app.mode(), Mode::Comment, "{}", app.status());
+    keys(&mut app, "Keep the old line");
+    press(&mut app, KeyCode::Enter);
+    let comment = &app.review().unwrap().comments()[0];
+    assert_eq!(comment.path, "a.txt");
+    assert_eq!(comment.excerpt, "-TWO");
+    assert_eq!(comment.side, Some(Side::Old));
+    assert_eq!(comment.rev.as_ref().unwrap().commit, base);
+    apply_updated_diff(&mut app, &rx);
+    assert_eq!(app.commit_id(), Some(new.as_str()));
+}
+
+#[test]
+fn jj_snapshot_follows_latest_rewrite_after_selection() {
+    if !have_jj() {
+        return;
+    }
+    let e = sample();
+    e.write("a.txt", "original\n");
+    e.jj(&["--quiet", "describe", "-m", "open change"]);
+    let (mut app, rx) = interactive(&e, None);
+    app.event(snapshot_finished(&rx));
+    open_at(&mut app, &rx);
+    goto_line(&mut app, "original", LineKind::Added);
+
+    e.write("a.txt", "snapshotted\n");
+    keys(&mut app, "rV");
+    app.event(snapshot_finished(&rx));
+    assert_eq!(app.mode(), Mode::Visual);
+    assert!(!app.commit_loading());
+
+    e.write("a.txt", "externally rewritten\n");
+    e.jj(&["--quiet", "describe", "-m", "rewritten change"]);
+    app.event(AppEvent::Reload);
+    let latest = app.rows()[app.working_row_index().unwrap()]
+        .info
+        .commit
+        .clone();
+    assert_eq!(app.commit_rows()[app.commit_cursor().row].text, "original");
+    press(&mut app, KeyCode::Esc);
+    assert!(
+        app.commit_loading(),
+        "the held view should follow the latest @"
+    );
+    apply_updated_diff(&mut app, &rx);
+    assert_eq!(app.commit_id(), Some(latest.as_str()));
+    assert_eq!(
+        app.commit_rows()[app.commit_cursor().row].text,
+        "externally rewritten"
+    );
+}
+
+#[test]
+fn jj_snapshot_dropped_during_selection_keeps_the_old_syntax_colours() {
+    if !have_jj() {
+        return;
+    }
+    let e = sample();
+    let original = "fn original() {}";
+    e.write("code.rs", &format!("{original}\n"));
+    e.jj(&["--quiet", "describe", "-m", "open change"]);
+    let mut opts = StartOptions::new(e.root.parent().unwrap().join("cache"));
+    opts.config.render.highlight = true;
+    opts.config.view.stats = false;
+    let (tx, rx) = mpsc::channel();
+    let v = vcs::open(&e.root, OpenOptions::default()).unwrap();
+    let mut app = App::new_with_sender(v, opts, tx).unwrap();
+    app.event(snapshot_finished(&rx));
+
+    keys(&mut app, "gg");
+    press(&mut app, KeyCode::Enter);
+    // Enter queues a snapshot, the original diff, and its syntax colours.
+    for _ in 0..3 {
+        app.event(rx.recv_timeout(Duration::from_secs(10)).unwrap());
+    }
+    goto_line(&mut app, original, LineKind::Added);
+    let row = app.commit_cursor().row;
+    let original_spans = app.commit_spans(&app.commit_rows()[row]).unwrap().clone();
+
+    e.write("code.rs", "// The edited line is now a comment.\n");
+    keys(&mut app, "r");
+    app.event(snapshot_finished(&rx));
+    assert!(app.commit_loading());
+    keys(&mut app, "V");
+    assert_eq!(app.mode(), Mode::Visual);
+    apply_updated_diff(&mut app, &rx);
+    let colours = rx.recv_timeout(Duration::from_secs(10)).unwrap();
+    assert!(matches!(colours, AppEvent::Highlighted { .. }));
+    app.event(colours);
+
+    assert_eq!(app.commit_rows()[row].text, original);
+    assert_eq!(
+        app.commit_spans(&app.commit_rows()[row]),
+        Some(&original_spans)
+    );
+}
+
+#[test]
+fn jj_snapshot_before_the_first_diff_keeps_path_landing() {
+    if !have_jj() {
+        return;
+    }
+    let e = sample();
+    e.write("a.txt", "edited a\n");
+    e.write("b.txt", "edited b\n");
+    e.jj(&["--quiet", "describe", "-m", "both files"]);
+    let (mut app, rx) = interactive(&e, Some("b.txt"));
+    app.event(snapshot_finished(&rx));
+    let at = app.working_row_index().unwrap();
+    let old = app.rows()[at].info.commit.clone();
+
+    e.write("b.txt", "edited again\n");
+    keys(&mut app, "gg");
+    assert_eq!(app.cursor(), at);
+    press(&mut app, KeyCode::Enter);
+    let first = receive(&rx);
+    let second = receive(&rx);
+    // Apply the snapshot before delivering the original diff result.
+    let (snapshot, original) = if matches!(first, AppEvent::JjSnapshotFinished(_)) {
+        (first, second)
+    } else {
+        (second, first)
+    };
+    assert!(matches!(snapshot, AppEvent::JjSnapshotFinished(_)));
+    assert!(matches!(original, AppEvent::Loaded { .. }));
+    assert!(app.commit_loading());
+    app.event(snapshot);
+    app.event(original);
+    apply_updated_diff(&mut app, &rx);
+
+    assert_ne!(app.commit_id(), Some(old.as_str()));
+    let row = &app.commit_rows()[app.commit_cursor().row];
+    assert_eq!(row.kind, RowKind::FileHeader);
+    assert!(row.text.contains("b.txt"), "{row:?}");
 }
 
 #[test]

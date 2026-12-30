@@ -284,6 +284,8 @@ pub struct CommitView {
     pub(super) lines: Vec<usize>,
     /// The text width `lines` was built for.
     pub(super) lines_w: Option<usize>,
+    /// `lines` for other recent widths of the same `cells`.
+    pub(super) line_cache: super::wrap::LineCache,
     pub(super) search: Search,
     /// Visual mode's anchor row.
     pub(super) anchor: usize,
@@ -371,6 +373,7 @@ impl CommitView {
             wrap: false,
             lines: Vec::new(),
             lines_w: None,
+            line_cache: Default::default(),
             search: Search::default(),
             anchor: 0,
             side_sel: 0,

@@ -42,27 +42,35 @@ pub(super) struct Pos {
 /// Grapheme cells of `text`, laid out by [`display::cells`] (tabs to the
 /// next stop, a trailing `\r` hidden, zero-width graphemes skipped).
 pub(super) fn row_cells(text: &str) -> Vec<Cell> {
-    let body = text.strip_suffix('\r').unwrap_or(text);
-    if display::is_printable_ascii(body.as_bytes()) {
-        return body
-            .bytes()
-            .enumerate()
-            .map(|(col, b)| {
-                let class = if b == b' ' {
-                    Class::Blank
-                } else if b.is_ascii_alphanumeric() || b == b'_' {
-                    Class::Word
-                } else {
-                    Class::Punct
-                };
-                Cell {
-                    col,
-                    width: 1,
-                    class,
-                }
-            })
-            .collect();
+    plain_cells(text).unwrap_or_else(|| segmented_cells(text))
+}
+
+/// [`segmented_cells`] without grapheme segmentation, for a row of only
+/// printable ASCII and tabs (a trailing `\r` aside), where every byte is
+/// its own grapheme; `None` for any other row.
+fn plain_cells(text: &str) -> Option<Vec<Cell>> {
+    let body = text.strip_suffix('\r').unwrap_or(text).as_bytes();
+    if !body.iter().all(|&b| matches!(b, b'\t' | b' '..=b'~')) {
+        return None;
     }
+    let mut col = 0;
+    let cell = |&b: &u8| {
+        let (width, class) = match b {
+            b'\t' => (display::TAB_WIDTH - col % display::TAB_WIDTH, Class::Blank),
+            b' ' => (1, Class::Blank),
+            b'_' => (1, Class::Word),
+            _ if b.is_ascii_alphanumeric() => (1, Class::Word),
+            _ => (1, Class::Punct),
+        };
+        let c = Cell { col, width, class };
+        col += width;
+        c
+    };
+    Some(body.iter().map(cell).collect())
+}
+
+/// The cells of any `text`, from [`display::cells`].
+fn segmented_cells(text: &str) -> Vec<Cell> {
     display::cells(text)
         .into_iter()
         .map(|c| {
@@ -590,6 +598,58 @@ impl CommitView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Pieces that stress the fast paths: ASCII, tabs, CR, controls, wide,
+    /// combining, zero-width, emoji sequences.
+    const PIECES: &[&str] = &[
+        "a",
+        "Z",
+        "7",
+        "_",
+        " ",
+        ".",
+        "~",
+        "\t",
+        "\r",
+        "\r\n",
+        "\n",
+        "\0",
+        "\x1b",
+        "\x7f",
+        "\u{85}",
+        "é",
+        "日",
+        "한",
+        "\u{3000}",
+        "\u{301}",
+        "\u{200b}",
+        "\u{200d}",
+        "\u{fe0f}",
+        "\u{600}",
+        "👨\u{200d}👩",
+        "🇸🇪",
+        "ｱ",
+    ];
+
+    #[test]
+    fn plain_cells_match_the_segmented_ones() {
+        let ascii: String = (0u8..128).map(char::from).collect();
+        let mut texts = vec![String::new(), "\r".into(), "\r\r".into(), ascii];
+        for a in PIECES {
+            for b in PIECES {
+                for c in ["", "x", "\r", "\t"] {
+                    texts.push(format!("{a}{b}{c}"));
+                    texts.push(format!("ab{c}{a}{b}"));
+                }
+            }
+        }
+        for t in &texts {
+            assert_eq!(row_cells(t), segmented_cells(t), "{t:?}");
+        }
+        assert!(plain_cells("\tfn main() {}\r").is_some());
+        assert!(plain_cells("a\rb").is_none());
+        assert!(plain_cells("é").is_none());
+    }
 
     #[test]
     fn cells_are_grapheme_columns() {

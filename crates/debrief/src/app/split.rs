@@ -227,6 +227,7 @@ impl CommitView {
         }
         self.cells = OnceCell::new();
         self.lines_w = None;
+        self.line_cache.clear();
         self.relines();
     }
 

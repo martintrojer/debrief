@@ -22,23 +22,98 @@ use super::motion::Cell;
 /// there).
 pub(super) fn breaks(cells: &[Cell], w: usize) -> Vec<usize> {
     let w = w.max(1);
-    let mut out = vec![0];
-    let mut start = 0;
-    for c in cells {
-        if c.col + c.width > start + w && c.col > start {
-            start = c.col;
-            out.push(start);
-        }
+    if narrow(cells) {
+        return (0..cells.len().max(1)).step_by(w).collect();
     }
+    // A cell is a column or more wide: at one column, each is a line.
+    if w == 1 {
+        return cells.iter().map(|c| c.col).collect();
+    }
+    let mut out = Vec::new();
+    starts(cells, w, |s| out.push(s));
     out
 }
 
-/// How many screen lines [`breaks`] gives.
+/// How many screen lines [`breaks`] gives, without building them.
 #[cfg(test)]
 fn height(cells: &[Cell], w: usize) -> usize {
+    let w = w.max(1);
     match cells.last() {
-        Some(c) if c.col + c.width > w.max(1) => breaks(cells, w).len(),
+        Some(c) if c.col + c.width > w => {
+            if narrow(cells) {
+                cells.len().div_ceil(w)
+            } else if w == 1 {
+                cells.len()
+            } else {
+                let mut n = 0;
+                starts(cells, w, |_| n += 1);
+                n
+            }
+        }
         _ => 1,
+    }
+}
+
+/// Every cell is one column wide, so a cell's column is its index and the
+/// lines start every `w` columns. Cells are adjacent and at least one
+/// column wide (see [`super::display::cells`]), so the end of the last one
+/// tells.
+fn narrow(cells: &[Cell]) -> bool {
+    cells.last().is_none_or(|c| c.col + c.width == cells.len())
+}
+
+/// [`breaks`] for any cells and `w >= 1`, each start given to `line`: one
+/// walk over the cells, which jumps a line whose cells are all one column
+/// wide. Cells are adjacent and at least one column wide, so a line takes
+/// at most `w` of them, and exactly `w` when the `w`th still fits.
+fn starts(cells: &[Cell], w: usize, mut line: impl FnMut(usize)) {
+    line(0);
+    // The line's first cell, and its column.
+    let (mut i, mut start) = (0, 0);
+    loop {
+        let end = start + w;
+        let fit = |c: &Cell| c.col + c.width <= end;
+        if cells.get(i + (w - 1)).is_some_and(fit) {
+            i += w;
+        } else {
+            // The first cell stays on its line even when wider than it.
+            i += 1;
+            while cells.get(i).is_some_and(fit) {
+                i += 1;
+            }
+        }
+        let Some(c) = cells.get(i) else { return };
+        start = c.col;
+        line(start);
+    }
+}
+
+/// Widths [`LineCache`] keeps besides the one in use.
+const CACHED_WIDTHS: usize = 3;
+
+/// `lines` as built for recent text widths, oldest first, so going back to
+/// a width (a resize, the sidebar peek, wrap off and on) does not rewrap
+/// every row. Holds for the unified rows' cells: building rows clears it,
+/// and side by side, where the sides swap cells, never fills it.
+#[derive(Default)]
+pub(super) struct LineCache(Vec<(usize, Vec<usize>)>);
+
+impl LineCache {
+    pub(super) fn clear(&mut self) {
+        self.0.clear();
+    }
+
+    fn put(&mut self, w: usize, lines: Vec<usize>) {
+        self.0.retain(|e| e.0 != w);
+        if self.0.len() == CACHED_WIDTHS {
+            self.0.remove(0);
+        }
+        self.0.push((w, lines));
+    }
+
+    fn take(&mut self, w: usize) -> Option<Vec<usize>> {
+        let i = self.0.iter().position(|e| e.0 == w)?;
+        Some(self.0.remove(i).1)
     }
 }
 
@@ -71,20 +146,31 @@ impl CommitView {
         }
         let top = self.row_at(self.scroll);
         let into = self.scroll - self.line(top).min(self.scroll);
-        self.lines.clear();
-        self.lines_w = None;
+        // Out of the cache before the outgoing lines go in, which could
+        // evict it.
+        let cached = self.wrapping().then(|| self.line_cache.take(w)).flatten();
+        let old = std::mem::take(&mut self.lines);
+        if let Some(old_w) = self.lines_w.take() {
+            self.line_cache.put(old_w, old);
+        }
         if self.wrapping() {
-            self.lines.reserve(self.rows.len() + 1);
-            let mut at = 0;
-            for r in &self.rows {
-                self.lines.push(at);
-                at += display::wrap_height(&r.text, w);
-            }
-            self.lines.push(at);
+            self.lines = cached.unwrap_or_else(|| self.build_lines(w));
             self.lines_w = Some(w);
         }
         let top = top.min(self.last_row());
         self.scroll = self.line(top) + into.min(self.height_of(top) - 1);
+    }
+
+    /// `lines` for the current rows at `w` text columns.
+    fn build_lines(&self, w: usize) -> Vec<usize> {
+        let mut lines = Vec::with_capacity(self.rows.len() + 1);
+        let mut at = 0;
+        for r in &self.rows {
+            lines.push(at);
+            at += display::wrap_height(&r.text, w);
+        }
+        lines.push(at);
+        lines
     }
 
     /// Screen lines in all rows.
@@ -404,6 +490,8 @@ impl App {
 mod tests {
     use super::*;
     use crate::app::motion::row_cells;
+    use crate::app::test_support::fake_app;
+    use crate::vcs::CommitDiff;
 
     #[test]
     fn breaks_at_grapheme_starts() {
@@ -414,6 +502,142 @@ mod tests {
         assert_eq!(breaks(&row_cells("ab日c"), 3), [0, 2]);
         // A tab wider than the line sits alone on it.
         assert_eq!(breaks(&row_cells("\tx"), 3), [0, 4]);
+    }
+
+    /// [`breaks`] as a walk over every cell: the definition.
+    fn reference(cells: &[Cell], w: usize) -> Vec<usize> {
+        let w = w.max(1);
+        let mut out = vec![0];
+        let mut start = 0;
+        for c in cells {
+            if c.col + c.width > start + w && c.col > start {
+                start = c.col;
+                out.push(start);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn breaks_and_height_match_a_walk_over_the_cells() {
+        const PIECES: &[&str] = &[
+            "a",
+            "b",
+            " ",
+            "\t",
+            "\r",
+            "\x1b",
+            "\x7f",
+            "é",
+            "日",
+            "\u{301}",
+            "\u{200b}",
+            "👨\u{200d}👩",
+            "🇸🇪",
+        ];
+        // xorshift: the same rows every run.
+        let mut x = 0x2545_F491_4F6C_DD1D_u64;
+        let mut n = |m: usize| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x % m as u64) as usize
+        };
+        for i in 0..3000 {
+            // A third all one column wide.
+            let kinds = if i % 3 == 0 { 3 } else { PIECES.len() };
+            let s: String = (0..n(40)).map(|_| PIECES[n(kinds)]).collect();
+            let c = row_cells(&s);
+            for w in (0..12).chain([c.len(), c.len() + 1, 80]) {
+                let want = reference(&c, w);
+                assert_eq!(breaks(&c, w), want, "{s:?} at {w}");
+                assert_eq!(height(&c, w), want.len(), "{s:?} at {w}");
+            }
+        }
+    }
+
+    /// A wrapping view of `lines` added to one file.
+    fn view(app: &mut App, lines: &[&str]) {
+        let n = lines.len();
+        let mut patch = format!("diff --git a/f b/f\n--- a/f\n+++ b/f\n@@ -0,0 +1,{n} @@\n");
+        for l in lines {
+            patch += &format!("+{l}\n");
+        }
+        let v = app.commit.as_mut().unwrap();
+        v.wrap = true;
+        v.set_diff(CommitDiff {
+            message: String::new(),
+            files: crate::vcs::parse_unified(&patch),
+        });
+    }
+
+    fn rewrap(v: &mut CommitView, w: usize) -> Vec<usize> {
+        v.text_w = w;
+        v.relines();
+        let mut want = vec![0];
+        for r in 0..v.rows.len() {
+            want.push(want[r] + reference(v.cells(r), w).len());
+        }
+        assert_eq!(v.lines, want, "at {w}");
+        want
+    }
+
+    #[test]
+    fn width_cache_reuses_lines_until_the_rows_change() {
+        let (_tmp, mut app) = fake_app();
+        app.open_index(0);
+        view(&mut app, &["abcdefghij", "\t日本語", "x"]);
+        let v = app.commit.as_mut().unwrap();
+        let at4 = rewrap(v, 4);
+        let buf = v.lines.as_ptr();
+        rewrap(v, 6);
+        assert_eq!(rewrap(v, 4), at4);
+        assert_eq!(v.lines.as_ptr(), buf, "a revisited width is not rebuilt");
+        // Wrap off and on again keeps it too.
+        v.wrap = false;
+        v.relines();
+        assert!(v.lines.is_empty());
+        v.wrap = true;
+        rewrap(v, 4);
+        assert_eq!(v.lines.as_ptr(), buf);
+        for w in 5..20 {
+            rewrap(v, w);
+            assert!(v.line_cache.0.len() <= CACHED_WIDTHS);
+        }
+        // A reload with as many rows but other text: nothing stale.
+        rewrap(v, 4);
+        rewrap(v, 6);
+        view(&mut app, &["a", "b", "cdefghijklmnop"]);
+        let v = app.commit.as_mut().unwrap();
+        assert_ne!(rewrap(v, 4), at4);
+        rewrap(v, 6);
+        // Side by side and back rebuilds the rows.
+        rewrap(v, 4);
+        v.relayout(true, &mut []);
+        assert!(v.lines.is_empty());
+        // Nothing is cached there, so changing sides has nothing to drop.
+        v.swap_side();
+        v.relines();
+        assert!(v.line_cache.0.is_empty());
+        v.relayout(false, &mut []);
+        rewrap(v, 4);
+    }
+
+    #[test]
+    fn width_cache_holds_a_cycle_of_four_widths() {
+        let (_tmp, mut app) = fake_app();
+        app.open_index(0);
+        view(&mut app, &["abcdefghij", "\t日本語", "x"]);
+        let v = app.commit.as_mut().unwrap();
+        for w in 40..44 {
+            rewrap(v, w);
+            // Spare room marks the buffer: a rebuild has none.
+            v.lines.reserve(100);
+        }
+        for w in (40..44).chain(40..44) {
+            rewrap(v, w);
+            assert!(v.lines.capacity() >= 100, "rebuilt at {w}");
+        }
     }
 
     #[test]

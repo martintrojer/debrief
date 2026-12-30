@@ -758,6 +758,59 @@ fn an_open_picker_follows_the_batch_on_the_tick() {
     assert_eq!(v.items[0].detail, "arrived");
 }
 
+/// The open comment list's bodies, in order.
+fn listed(app: &App) -> Vec<String> {
+    let v = app.picker().unwrap();
+    v.items.iter().map(|i| i.detail.clone()).collect()
+}
+
+/// A poll rebuilds the list only for a batch that changed since it was
+/// built, whichever read of the file saw the change.
+#[test]
+fn an_open_picker_follows_polled_explicit_and_editor_reloads() {
+    let f = fixture();
+    let app = f.open();
+    let top = app.rows()[0].info.commit.clone();
+    let first = add_diff(&f, &top, "a.txt", 3, "one");
+    let mut app = app.with_env(|k| (k == "VISUAL").then(|| "true".to_string()));
+    keys(&mut app, " rl");
+    assert_eq!(listed(&app), ["one"]);
+    let mut now = Instant::now();
+    let mut tick = |app: &mut App| {
+        now += REVIEW_POLL;
+        app.tick(now);
+    };
+
+    // Seen first by the poll: added, edited and removed by another handle.
+    add_diff(&f, &top, "b.txt", 2, "two");
+    tick(&mut app);
+    assert_eq!(listed(&app), ["one", "two"]);
+    f.review().edit(first, "uno").unwrap();
+    tick(&mut app);
+    assert_eq!(listed(&app), ["uno", "two"]);
+    f.review().remove(first).unwrap();
+    tick(&mut app);
+    assert_eq!(listed(&app), ["two"]);
+
+    // Seen first by an explicit reload that leaves the list alone (C-c
+    // reads the batch before asking), so the next poll sees no change.
+    add_diff(&f, &top, "big.txt", 1, "three");
+    app.key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
+    assert_eq!(app.mode(), Mode::QuitPrompt);
+    press(&mut app, KeyCode::Esc);
+    assert_eq!(app.mode(), Mode::Picker);
+    tick(&mut app);
+    assert_eq!(listed(&app), ["two", "three"]);
+
+    // Seen first by the reload after the editor.
+    app.key(KeyEvent::new(KeyCode::Char('e'), KeyModifiers::CONTROL));
+    add_diff(&f, &top, "c.txt", 1, "four");
+    app.run_pending_effect();
+    assert_eq!(listed(&app), ["two", "three", "four"]);
+    tick(&mut app);
+    assert_eq!(listed(&app), ["two", "three", "four"]);
+}
+
 // Bracketed paste.
 
 fn paste(app: &mut App, text: &str) {

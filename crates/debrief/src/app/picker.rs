@@ -80,6 +80,9 @@ pub(super) struct Picker {
     filtered: Vec<usize>,
     selected: usize,
     input: String,
+    /// The batch's [`Review::revision`](debrief_review::Review::revision)
+    /// a comment list's `items` were built from.
+    review_revision: Option<u64>,
 }
 
 /// What the UI draws for the open picker.
@@ -213,16 +216,22 @@ impl App {
         self.mode = Mode::Picker;
     }
 
-    /// The batch changed: rebuild an open comment list (the session list
+    /// The batch may have changed: rebuild an open comment list unless it
+    /// was built from the batch's current revision (the session list
     /// doesn't follow the batch).
     pub(super) fn picker_refresh(&mut self) {
+        let revision = self.review_revision();
         if self
             .picker
             .as_ref()
-            .is_some_and(|p| p.kind == PickerKind::Comments)
+            .is_some_and(|p| p.kind == PickerKind::Comments && p.review_revision != revision)
         {
             self.picker_rebuild();
         }
+    }
+
+    fn review_revision(&self) -> Option<u64> {
+        self.review.as_ref().map(|r| r.revision())
     }
 
     /// Rebuild the items, keeping the filter and, as near as it can, the
@@ -240,8 +249,10 @@ impl App {
             PickerKind::Sessions => self.session_items(),
             PickerKind::Branches => self.branch_items(),
         };
+        let revision = self.review_revision();
         if let Some(p) = &mut self.picker {
             p.items = items;
+            p.review_revision = revision;
             p.refilter();
         }
     }
@@ -526,5 +537,44 @@ impl App {
     pub fn with_terminal(mut self, w: impl FnMut(&[u8]) -> std::io::Result<()> + 'static) -> Self {
         self.terminal = Box::new(w);
         self
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use debrief_review::{Comment, Review};
+
+    use super::PickerKind;
+    use crate::app::test_support::fake_app;
+
+    #[test]
+    fn a_refresh_rebuilds_the_comment_list_only_for_a_new_revision() {
+        let (tmp, mut app) = fake_app();
+        let mut other = Review::open(&tmp.path().join("cache"), &tmp.path().join("repo")).unwrap();
+        other
+            .add(Comment::on_file("a.txt", 1..=1, "", "one"))
+            .unwrap();
+        app.review_reload();
+        app.picker_open_kind(PickerKind::Comments);
+        let listed = |app: &crate::app::App| app.picker().unwrap().items.len();
+        assert_eq!(listed(&app), 1);
+
+        // Emptied by hand: it stays empty only if nothing rebuilds it.
+        let empty = |app: &mut crate::app::App| {
+            let p = app.picker.as_mut().unwrap();
+            p.items.clear();
+            p.filtered.clear();
+        };
+        empty(&mut app);
+        app.review_reload();
+        app.picker_refresh();
+        assert_eq!(listed(&app), 0, "same revision: not rebuilt");
+
+        other
+            .add(Comment::on_file("b.txt", 1..=1, "", "two"))
+            .unwrap();
+        app.review_reload();
+        app.picker_refresh();
+        assert_eq!(listed(&app), 2, "new revision: rebuilt");
     }
 }

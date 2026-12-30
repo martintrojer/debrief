@@ -765,6 +765,125 @@ fn painted_review_markers_match_a_full_scan() {
     }
 }
 
+/// `]r` / `[r` stop on the first marked row of each comment, as a scan of
+/// the rows finds it, with a batch large enough to be indexed: a renamed, a
+/// deleted and an added file, unified, wrapped and on each side.
+#[test]
+fn jumps_stop_where_a_full_scan_finds_each_comment_first() {
+    use debrief::app::review::NO_MORE_REVIEW;
+    use debrief_review::{Comment, Rev, Review, Side};
+
+    let long = "word ".repeat(40);
+    let changed = |from: u32| {
+        (from..from + 8)
+            .flat_map(|n| {
+                [
+                    line(LineKind::Removed, n, "gone"),
+                    line(LineKind::Added, n, &long),
+                    line(LineKind::Context, n + 8, "same"),
+                ]
+            })
+            .collect::<Vec<_>>()
+    };
+    let only = |kind| (1..9).map(|n| line(kind, n, "x")).collect::<Vec<_>>();
+    let files = vec![
+        file(Some("old.rs"), Some("new.rs"), changed(1)),
+        file(Some("gone.rs"), None, only(LineKind::Removed)),
+        file(None, Some("added.rs"), only(LineKind::Added)),
+        // No line of it is marked: `[r` from the end starts off a target.
+        file(Some("zz"), Some("zz"), vec![]),
+    ];
+    let here = "c0ffee0000000000000000000000000000000000";
+    let sides = [
+        ("new.rs", Some(Side::New)),
+        ("new.rs", Some(Side::Old)), // marks nothing: not the old name
+        ("new.rs", None),
+        ("old.rs", Some(Side::Old)),
+        ("old.rs", Some(Side::New)), // marks nothing: not the new name
+        ("gone.rs", Some(Side::Old)),
+        ("added.rs", Some(Side::New)),
+    ];
+    let comments: Vec<Comment> = (0..42)
+        .map(|i| {
+            let (path, side) = sides[i % sides.len()];
+            let a = (i as u32 * 5) % 17 + 1;
+            let mut c = Comment::on_file(path, a..=a + i as u32 % 3, "", "b");
+            c.rev = Some(Rev {
+                commit: here.into(),
+                change: None,
+                summary: None,
+                branch: None,
+            });
+            c.side = side;
+            c.id = i as u64 + 1;
+            c
+        })
+        .collect();
+
+    for (split, wrap) in [(false, false), (false, true), (true, false)] {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("repo");
+        std::fs::create_dir(&root).unwrap();
+        let cache = tmp.path().join("cache");
+        Review::open(&cache, &root)
+            .unwrap()
+            .restore(&comments)
+            .unwrap();
+        let fake = Fake {
+            root,
+            diff: CommitDiff {
+                message: String::new(),
+                files: files.clone(),
+            },
+            summary: "s".into(),
+        };
+        let mut opts = StartOptions::new(cache);
+        opts.config.view.wrap = wrap;
+        opts.config.view.split_min_width = 60;
+        if split {
+            opts.config.view.layout = debrief::app::config::Layout::Split;
+        }
+        let mut app = App::new(Box::new(fake), opts).unwrap();
+        app.event(debrief::app::AppEvent::Resize(120, 30));
+        app.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(app.commit_split(), split, "{}", app.status());
+
+        for _ in 0..if split { 2 } else { 1 } {
+            let mut want = std::collections::BTreeSet::new();
+            for c in &comments {
+                let first = (0..app.commit_rows().len())
+                    .find(|&r| app.comments_at(r).iter().any(|x| x.id == c.id));
+                want.extend(first);
+            }
+            let want: Vec<usize> = want.into_iter().collect();
+            let at = (split, wrap, app.split_side());
+            assert!(want.len() > 4, "{at:?}: {want:?}");
+
+            for (start, jump) in [("gg", "]r"), ("G", "[r")] {
+                keys(&mut app, start);
+                let mut got = Vec::new();
+                loop {
+                    keys(&mut app, jump);
+                    if app.status() == NO_MORE_REVIEW {
+                        break;
+                    }
+                    got.push(app.commit_cursor().row);
+                    assert!(got.len() <= want.len(), "{at:?} {jump}: {got:?}");
+                }
+                if jump == "[r" {
+                    got.reverse();
+                }
+                assert_eq!(got, want, "{at:?} {jump}");
+            }
+            keys(&mut app, "gg3]r");
+            assert_eq!(app.commit_cursor().row, want[2], "{at:?}");
+            if split {
+                app.key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+            }
+        }
+    }
+}
+
 #[test]
 fn minified_cjk_tabs_and_lazy_motions_across_unified_wrap_and_split() {
     let minified = format!("HEAD_{}_TAIL", "function a(b,c){return b+c;}".repeat(3600));

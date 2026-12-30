@@ -1127,13 +1127,22 @@ impl App {
                 let restore = v.restore.take();
                 // A search typed while loading saw no rows.
                 self.refresh_search();
+                // Hold the worker's focus handle until layout sync, session
+                // restore, and comment jump settle on the final cursor row.
+                let colouring = self.commit.as_mut().and_then(|v| v.colouring.take());
+                self.commit_follow();
                 if let Some(r) = restore {
                     self.session_put_back(r);
                 }
                 if let Some(c) = pick {
                     self.goto_comment(&c);
                 }
-                self.commit_follow();
+                if let Some(v) = &mut self.commit
+                    && let Some(c) = colouring
+                {
+                    c.job.focus(v.file_at(v.cur.row));
+                    v.colouring = Some(c);
+                }
             }
             Err(e) => {
                 v.loading = false;

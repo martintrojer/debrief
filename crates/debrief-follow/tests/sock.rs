@@ -3,12 +3,30 @@
 //! 300 ms, far longer than a local socket write.
 #![cfg(unix)]
 
+use std::io::{ErrorKind, Read, Write};
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use debrief_follow as f;
 use tempfile::TempDir;
+
+/// A pid that has already exited and been reaped.
+fn dead_pid() -> u32 {
+    let mut child = std::process::Command::new("/bin/sh")
+        .args(["-c", "exit 0"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let pid = child.id();
+    let _ = child.wait();
+    pid
+}
 
 /// A short socket dir: Unix socket paths are capped near 104 bytes.
 fn sock_dir() -> (TempDir, PathBuf) {
@@ -48,9 +66,9 @@ fn a_sent_line_reaches_the_listener_in_scope_only() {
 fn a_dead_socket_is_removed_by_the_next_sender() {
     let (_base, dir) = sock_dir();
     f::ensure_dir(&dir).unwrap();
-    let stale = dir.join(f::socket_name("any", "ramble", 1));
+    let stale = dir.join(f::socket_name("any", "ramble", dead_pid()));
     // Bind and drop: the file stays, nothing listens.
-    drop(std::os::unix::net::UnixListener::bind(&stale).unwrap());
+    drop(UnixListener::bind(&stale).unwrap());
     assert!(stale.exists());
     f::send_all(&dir, "any", 1, Path::new("/x.md"));
     assert!(!stale.exists());
@@ -100,6 +118,145 @@ fn a_client_holding_its_connection_open_does_not_stall_others() {
     }
     assert_eq!(got, Some((PathBuf::from("/n/a.md"), 7)));
     hog.join().unwrap();
+}
+
+#[test]
+fn healthy_client_delivers_quickly_behind_silent_and_trickling_clients() {
+    let (_base, dir) = sock_dir();
+    let (tx, rx) = mpsc::channel();
+    let listener = f::listen(&dir, "any", "debrief", move |p, l| {
+        let _ = tx.send((p, l));
+    })
+    .unwrap();
+    let sock = listener.path().to_path_buf();
+
+    // Hold 10 silent clients and 2 trickling clients open concurrently.
+    let silent: Vec<_> = (0..10)
+        .map(|_| UnixStream::connect(&sock).unwrap())
+        .collect();
+    let stop = Arc::new(AtomicBool::new(false));
+    let tricklers: Vec<_> = (0..2)
+        .map(|_| {
+            let sock = sock.clone();
+            let stop = Arc::clone(&stop);
+            std::thread::spawn(move || {
+                let mut s = UnixStream::connect(&sock).unwrap();
+                for _ in 0..20 {
+                    if stop.load(Ordering::Relaxed) || s.write_all(b"x").is_err() {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(200));
+                }
+            })
+        })
+        .collect();
+
+    // Let the listener accept the slow clients first.
+    std::thread::sleep(Duration::from_millis(30));
+
+    let t0 = Instant::now();
+    f::send_all(&dir, "any", 42, Path::new("/n/healthy.md"));
+    let got = rx
+        .recv_timeout(Duration::from_millis(500))
+        .expect("healthy client delivered");
+    let elapsed = t0.elapsed();
+    assert_eq!(got, (PathBuf::from("/n/healthy.md"), 42));
+    assert!(
+        elapsed < Duration::from_millis(50),
+        "healthy client took {elapsed:?} behind silent/trickling clients"
+    );
+
+    stop.store(true, Ordering::Relaxed);
+    drop(silent);
+    for t in tricklers {
+        t.join().unwrap();
+    }
+}
+
+#[test]
+fn a_trickling_client_times_out_within_deadline() {
+    let (_base, dir) = sock_dir();
+    let (tx, rx) = mpsc::channel();
+    let listener = f::listen(&dir, "any", "debrief", move |p, l| {
+        let _ = tx.send((p, l));
+    })
+    .unwrap();
+    let sock = listener.path().to_path_buf();
+
+    let stream = UnixStream::connect(&sock).unwrap();
+    let mut reader = stream.try_clone().unwrap();
+    let mut writer = stream;
+    let t0 = Instant::now();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_w = Arc::clone(&stop);
+    let trickler = std::thread::spawn(move || {
+        // 1 byte every 200 ms, never sending '\n': would hang indefinitely
+        // if the deadline were only checked between lines.
+        for _ in 0..20 {
+            if stop_w.load(Ordering::Relaxed) || writer.write_all(b"x").is_err() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    });
+
+    // Server closes the connection once its ~500 ms total deadline expires,
+    // which surfaces here as EOF (Ok(0)).
+    reader
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    let mut byte = [0u8; 1];
+    let n = reader.read(&mut byte).expect("EOF from server timeout");
+    let elapsed = t0.elapsed();
+    assert_eq!(n, 0, "expected server to close the trickling connection");
+    assert!(
+        elapsed >= Duration::from_millis(400) && elapsed <= Duration::from_millis(900),
+        "trickling client timed out in {elapsed:?}, expected ~500 ms"
+    );
+    assert!(
+        rx.try_recv().is_err(),
+        "incomplete trickled line must not be emitted"
+    );
+
+    stop.store(true, Ordering::Relaxed);
+    trickler.join().unwrap();
+}
+
+#[test]
+fn econnrefused_keeps_live_pid_socket_and_removes_dead_pid_socket() {
+    let (_base, dir) = sock_dir();
+    f::ensure_dir(&dir).unwrap();
+
+    // A socket whose encoded PID is our own live process: simulates a live
+    // listener returning ECONNREFUSED (e.g. macOS listen backlog full).
+    let live = dir.join(f::socket_name("any", "debrief", std::process::id()));
+    drop(UnixListener::bind(&live).unwrap());
+
+    // A stale socket whose encoded PID is dead, plus one with an unparseable PID.
+    let dead = dir.join(f::socket_name("any", "ramble", dead_pid()));
+    drop(UnixListener::bind(&dead).unwrap());
+    let malformed = dir.join("any.ramble.notapid.sock");
+    drop(UnixListener::bind(&malformed).unwrap());
+
+    assert_eq!(
+        UnixStream::connect(&live).unwrap_err().kind(),
+        ErrorKind::ConnectionRefused
+    );
+
+    f::send_all(&dir, "any", 1, Path::new("/x.md"));
+
+    assert!(
+        live.exists(),
+        "live PID's socket must not be deleted on ECONNREFUSED"
+    );
+    assert!(
+        !dead.exists(),
+        "dead PID's stale socket must still be cleaned up"
+    );
+    assert!(
+        !malformed.exists(),
+        "unparseable PID's stale socket must be cleaned up"
+    );
 }
 
 #[test]

@@ -2,7 +2,8 @@ use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 use crate::{ANY, DIR_PREFIX, Mux};
 
@@ -16,6 +17,11 @@ const IO_TIMEOUT: Duration = Duration::from_millis(500);
 /// The most a listener reads from one client: far more than a few
 /// `<line> <path>` messages, so a stuck client can't grow memory.
 const MAX_READ: u64 = 64 * 1024;
+
+/// Maximum clients served concurrently by one listener: high enough that
+/// dozens of slow or silent clients never block healthy senders, while
+/// keeping thread and fd usage bounded under a flood.
+const MAX_CLIENTS: usize = 64;
 
 /// `<base>/debrief-follow-<uid>`, where base is the first set, non-empty one of
 /// `$XDG_RUNTIME_DIR`, `$TMPDIR`, else `/tmp`.
@@ -132,10 +138,31 @@ pub fn in_scope(scope: &str, name: &str) -> bool {
             .is_some_and(|(s, _)| s == scope || s == ANY)
 }
 
+/// The pid encoded in `<scope>.<tool>.<pid>.sock`.
+fn socket_pid(name: &str) -> Option<u32> {
+    let stem = name.strip_suffix(".sock")?;
+    let (prefix, pid) = stem.rsplit_once('.')?;
+    prefix.contains('.').then(|| pid.parse().ok()).flatten()
+}
+
+/// Whether `pid` refers to a live process we can signal (and therefore one
+/// that could own a socket in our user-only directory).
+fn pid_alive(pid: u32) -> bool {
+    let Ok(raw) = i32::try_from(pid) else {
+        return false;
+    };
+    let Some(pid) = rustix::process::Pid::from_raw(raw) else {
+        return false;
+    };
+    rustix::process::test_kill_process(pid).is_ok()
+}
+
 /// Send `line` of `path` to every socket in `dir` that a sender in
 /// `scope` reaches. Nothing is sent unless `dir` passes [`check_dir`]. A
-/// socket that refuses the connection (its listener is gone) is deleted.
-/// Errors are swallowed: editor hooks must never fail.
+/// socket that refuses the connection is deleted only if the pid encoded
+/// in its name is no longer alive (a live listener whose backlog filled
+/// must keep its socket). Errors are swallowed: editor hooks must never
+/// fail.
 pub fn send_all(dir: &Path, scope: &str, line: usize, path: &Path) {
     if check_dir(dir).is_err() {
         return;
@@ -146,8 +173,9 @@ pub fn send_all(dir: &Path, scope: &str, line: usize, path: &Path) {
     let msg = message(line, path);
     for e in entries.flatten() {
         let name = e.file_name();
+        let name = name.to_string_lossy();
         let is_socket = e.file_type().is_ok_and(|t| t.is_socket());
-        if !is_socket || !in_scope(scope, &name.to_string_lossy()) {
+        if !is_socket || !in_scope(scope, &name) {
             continue;
         }
         let sock = e.path();
@@ -157,10 +185,50 @@ pub fn send_all(dir: &Path, scope: &str, line: usize, path: &Path) {
                 let _ = s.write_all(msg.as_bytes());
             }
             Err(e) if e.kind() == ErrorKind::ConnectionRefused => {
-                let _ = std::fs::remove_file(&sock);
+                if !socket_pid(&name).is_some_and(pid_alive) {
+                    let _ = std::fs::remove_file(&sock);
+                }
             }
             Err(_) => {}
         }
+    }
+}
+
+/// Bounded concurrency gate for client handler threads.
+struct ClientSlots {
+    active: Mutex<usize>,
+    freed: Condvar,
+}
+
+struct ClientPermit {
+    slots: Arc<ClientSlots>,
+}
+
+impl ClientSlots {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            active: Mutex::new(0),
+            freed: Condvar::new(),
+        })
+    }
+
+    fn acquire(self: &Arc<Self>) -> ClientPermit {
+        let mut active = self.active.lock().unwrap_or_else(|e| e.into_inner());
+        while *active >= MAX_CLIENTS {
+            active = self.freed.wait(active).unwrap_or_else(|e| e.into_inner());
+        }
+        *active += 1;
+        ClientPermit {
+            slots: Arc::clone(self),
+        }
+    }
+}
+
+impl Drop for ClientPermit {
+    fn drop(&mut self) {
+        let mut active = self.slots.active.lock().unwrap_or_else(|e| e.into_inner());
+        *active = active.saturating_sub(1);
+        self.slots.freed.notify_one();
     }
 }
 
@@ -183,8 +251,8 @@ impl Drop for Listener {
 }
 
 /// Bind `<dir>/<scope>.<tool>.<pid>.sock` (creating `dir` per
-/// [`ensure_dir`]) and serve it on a thread: each client's last valid line
-/// goes to `emit(path, line)`.
+/// [`ensure_dir`]) and serve it concurrently (bounded by [`MAX_CLIENTS`]):
+/// each client's last valid line goes to `emit(path, line)`.
 pub fn listen(
     dir: &Path,
     scope: &str,
@@ -196,6 +264,9 @@ pub fn listen(
     // A leftover from an earlier process with our pid.
     let _ = std::fs::remove_file(&path);
     let listener = UnixListener::bind(&path)?;
+    let emit = Arc::new(Mutex::new(emit));
+    let slots = ClientSlots::new();
+    let worker_name = format!("{tool}-follow-client");
     std::thread::Builder::new()
         .name(format!("{tool}-follow"))
         .spawn(move || {
@@ -205,31 +276,62 @@ pub fn listen(
                     std::thread::sleep(IO_TIMEOUT);
                     continue;
                 };
-                if let Some((line, path)) = read_client(conn) {
-                    emit(path, line);
+                let permit = slots.acquire();
+                let emit = Arc::clone(&emit);
+                if std::thread::Builder::new()
+                    .name(worker_name.clone())
+                    .spawn(move || {
+                        let _permit = permit;
+                        if let Some((line, path)) = read_client(conn)
+                            && let Ok(emit) = emit.lock()
+                        {
+                            emit(path, line);
+                        }
+                    })
+                    .is_err()
+                {
+                    // e.g. OS thread limit reached: permit already dropped.
+                    std::thread::sleep(IO_TIMEOUT);
                 }
             }
         })?;
     Ok(Listener { path })
 }
 
-/// The last valid line one client sends. Clients are served one at a
-/// time, so each gets [`IO_TIMEOUT`] in total and [`MAX_READ`] bytes:
-/// a client that holds its connection open can't stall the others.
-fn read_client(conn: UnixStream) -> Option<(usize, PathBuf)> {
-    let deadline = std::time::Instant::now() + IO_TIMEOUT;
-    let mut reader = BufReader::new(conn.try_clone().ok()?.take(MAX_READ));
-    let mut last = None;
-    let mut buf = Vec::new();
-    loop {
-        let left = deadline.saturating_duration_since(std::time::Instant::now());
+/// Reads from `conn` with a total wall-clock deadline enforced on every
+/// underlying `read`, so a client trickling bytes within a single line
+/// cannot extend its lifetime past `deadline`.
+struct DeadlineReader {
+    conn: UnixStream,
+    deadline: Instant,
+}
+
+impl Read for DeadlineReader {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let left = self.deadline.saturating_duration_since(Instant::now());
         if left.is_zero() {
-            break;
+            return Err(std::io::Error::from(ErrorKind::TimedOut));
         }
         // macOS refuses the timeout (EINVAL) once the client has closed,
         // as `--goto` does right after writing; its reads then can't
         // block, so go on without one.
-        let _ = conn.set_read_timeout(Some(left));
+        let _ = self.conn.set_read_timeout(Some(left));
+        self.conn.read(buf)
+    }
+}
+
+/// The last valid line one client sends. Each client gets [`IO_TIMEOUT`]
+/// in total (enforced on every read) and [`MAX_READ`] bytes: a silent or
+/// trickling client can't hold a worker slot past its deadline.
+fn read_client(conn: UnixStream) -> Option<(usize, PathBuf)> {
+    let deadline = Instant::now() + IO_TIMEOUT;
+    let mut reader = BufReader::new(DeadlineReader { conn, deadline }.take(MAX_READ));
+    let mut last = None;
+    let mut buf = Vec::new();
+    loop {
+        if deadline.saturating_duration_since(Instant::now()).is_zero() {
+            break;
+        }
         buf.clear();
         match reader.read_until(b'\n', &mut buf) {
             Ok(0) => break,
@@ -313,5 +415,22 @@ mod tests {
             "tmux and rex apart"
         );
         assert!(!in_scope(ANY, "notes.txt"));
+    }
+
+    #[test]
+    fn socket_pid_parses_only_well_formed_names() {
+        assert_eq!(socket_pid(&socket_name("any", "debrief", 42)), Some(42));
+        assert_eq!(socket_pid(&socket_name("t1w2", "ramble", 9999)), Some(9999));
+        assert_eq!(socket_pid("any.debrief.notapid.sock"), None);
+        assert_eq!(socket_pid("42.sock"), None);
+        assert_eq!(socket_pid("any.42.sock"), None);
+        assert_eq!(socket_pid("any.debrief.42.txt"), None);
+    }
+
+    #[test]
+    fn pid_alive_recognizes_self_and_rejects_invalid_pids() {
+        assert!(pid_alive(std::process::id()));
+        assert!(!pid_alive(0));
+        assert!(!pid_alive(u32::MAX));
     }
 }

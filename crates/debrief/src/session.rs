@@ -234,9 +234,19 @@ impl Store {
     pub fn load(&self, key: &str) -> io::Result<Option<Session>> {
         let path = self.path(key)?;
         match fs::read(&path) {
-            Ok(bytes) => self.parse(&path, &bytes).map(Some),
+            Ok(bytes) => {
+                let s = self.parse(&path, &bytes)?;
+                if s.commit != key {
+                    return Err(invalid(format!(
+                        "{} contains a session for {}",
+                        path.display(),
+                        s.commit
+                    )));
+                }
+                Ok(Some(s))
+            }
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(e),
+            Err(e) => Err(in_file(&path, e)),
         }
     }
 

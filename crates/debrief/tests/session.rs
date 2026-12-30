@@ -731,7 +731,8 @@ fn session_list_counts_sent_comments() {
 fn a_corrupt_session_is_reported_and_skipped() {
     let f = fixture();
     let (top, _) = save_top_with_comment(&f);
-    std::fs::write(f.store().path("deadbeef").unwrap(), "{oops").unwrap();
+    let middle = f.app().rows()[1].info.commit.clone();
+    std::fs::write(f.store().path(&middle).unwrap(), "{oops").unwrap();
     let mut app = f.app();
     assert!(
         app.status().starts_with("session skipped: "),
@@ -748,6 +749,39 @@ fn a_corrupt_session_is_reported_and_skipped() {
         "reported once: {}",
         app.status()
     );
+}
+
+#[test]
+fn sessions_outside_the_first_page_are_loaded_when_requested() {
+    let f = fixture();
+    let (top, _) = save_top_with_comment(&f);
+    let rows = f.app();
+    let middle = &rows.rows()[1].info.commit;
+    let base = &rows.rows()[2].info.commit;
+    let mut s = f.store().load(&top).unwrap().unwrap();
+    s.commit.clone_from(middle);
+    s.comments.clear();
+    f.store().save(&s).unwrap();
+    std::fs::write(f.store().path(base).unwrap(), "{oops").unwrap();
+
+    let mut opts = StartOptions::new(f.cache.clone());
+    opts.limit = 1;
+    let mut app = App::new(
+        vcs::open(&f.root, vcs::OpenOptions::default()).unwrap(),
+        opts,
+    )
+    .unwrap();
+    assert!(app.status().is_empty(), "{}", app.status());
+    assert!(app.session_marker(&app.rows()[0]).is_some());
+    assert!(app.saved_session(middle).is_none());
+
+    keys(&mut app, "G");
+    assert_eq!(&app.rows()[1].info.commit, middle);
+    assert!(app.session_marker(&app.rows()[1]).is_some());
+    keys(&mut app, " rs");
+    assert_eq!(app.picker().unwrap().items.len(), 2);
+    assert!(app.status().starts_with("session skipped: "));
+    assert!(app.status().contains(base));
 }
 
 #[test]
@@ -1075,6 +1109,22 @@ fn the_working_copy_session_holds_old_side_comments_on_its_base() {
     open(&mut app, 0);
     assert_eq!(f.comments().len(), 1, "restored");
     assert_eq!(app.review_marked_rows().len(), 1);
+
+    // The saved comment still names its original base after HEAD moves.
+    common::commit(&f.root, "new head");
+    let mut app = f.app().with_terminal(|_| Ok(()));
+    assert_ne!(app.rows()[0].info.commit, head);
+    assert!(app.rows().iter().all(|r| !r.working));
+    std::fs::create_dir(f.store().path("unrelated").unwrap()).unwrap();
+    keys(&mut app, " rr");
+    app.run_pending_effect();
+    assert!(
+        app.status().starts_with("Review copied to clipboard ("),
+        "{}",
+        app.status()
+    );
+    assert!(f.comments().is_empty());
+    assert_eq!(f.store().load(WORKING).unwrap().unwrap().unsent_count(), 0);
 }
 
 #[test]

@@ -95,6 +95,8 @@ pub struct Review {
     file: PathBuf,
     lock: PathBuf,
     comments: Vec<Comment>,
+    /// See [`Review::revision`].
+    revision: u64,
     /// The settled file version `comments` was read from, which
     /// [`Review::poll_reload`] does not parse again; `None` if unknown.
     stamp: Option<Stamp>,
@@ -112,6 +114,7 @@ impl Review {
             lock: dir.join(format!("{stem}.lock")),
             root,
             comments: Vec::new(),
+            revision: 0,
             stamp: None,
         };
         review.reload()?;
@@ -126,6 +129,13 @@ impl Review {
     /// The comments, sorted by path, then first line, then id.
     pub fn comments(&self) -> &[Comment] {
         &self.comments
+    }
+
+    /// Grows every time [`Review::comments`] changes through this handle,
+    /// whether by a mutation or a reload: while it is the same, so are the
+    /// comments.
+    pub fn revision(&self) -> u64 {
+        self.revision
     }
 
     /// Adds `c` with the current time and a fresh id; returns the id.
@@ -150,7 +160,7 @@ impl Review {
         sort(&mut comments);
         self.write_file(&comments)?;
         record_issued(&mut lock, id)?;
-        self.comments = comments;
+        self.set_comments(comments);
         Ok(id)
     }
 
@@ -198,7 +208,7 @@ impl Review {
             self.write_file(&comments)?;
             record_issued(&mut lock, last)?;
         }
-        self.comments = comments;
+        self.set_comments(comments);
         Ok(out)
     }
 
@@ -249,7 +259,7 @@ impl Review {
                 self.write_file(&comments)?;
             }
         }
-        self.comments = comments;
+        self.set_comments(comments);
         Ok(removed)
     }
 
@@ -259,7 +269,7 @@ impl Review {
         let _lock = self.lock_exclusive()?;
         self.read_file()?;
         remove_if_exists(&self.file)?;
-        self.comments.clear();
+        self.set_comments(Vec::new());
         Ok(())
     }
 
@@ -294,8 +304,7 @@ impl Review {
             Some(f) => self.parse(f)?,
             None => Vec::new(),
         };
-        let changed = comments != self.comments;
-        self.comments = comments;
+        let changed = self.set_comments(comments);
         self.stamp = meta.and_then(|m| Stamp::settled(&m, now));
         Ok(changed)
     }
@@ -313,8 +322,19 @@ impl Review {
             sort(&mut comments);
             self.write_file(&comments)?;
         }
-        self.comments = comments;
+        self.set_comments(comments);
         Ok(r)
+    }
+
+    /// The only way `comments` is replaced, so that [`Review::revision`]
+    /// can't miss a change; true if they differ from what was held.
+    fn set_comments(&mut self, comments: Vec<Comment>) -> bool {
+        let changed = comments != self.comments;
+        if changed {
+            self.comments = comments;
+            self.revision += 1;
+        }
+        changed
     }
 
     /// The lock every mutation holds. A mutation may replace `comments`, so
@@ -521,6 +541,47 @@ mod tests {
     fn polls_the_file(r: &mut Review) -> bool {
         r.comments.clear();
         r.poll_reload().unwrap()
+    }
+
+    #[test]
+    fn the_revision_grows_with_every_change_and_only_then() {
+        let b = Batch::new();
+        let mut r = b.open();
+        let mut other = b.open();
+        let mut last = r.revision();
+        let mut grew = |r: &Review| {
+            assert!(r.revision() >= last, "monotonic");
+            std::mem::replace(&mut last, r.revision()) < r.revision()
+        };
+        assert!(!r.reload().unwrap() && !grew(&r), "unchanged reload");
+        assert!(!r.poll_reload().unwrap() && !grew(&r), "unchanged poll");
+
+        let id = r.add(Comment::on_file("c", 1..=1, "", "three")).unwrap();
+        assert!(grew(&r), "add");
+        assert!(r.edit(id, "drei").unwrap() && grew(&r), "edit");
+        assert!(r.edit(id, "drei").unwrap() && !grew(&r), "same body");
+        assert!(r.set_kind(id, Some("nit")).unwrap() && grew(&r), "kind");
+        let gone = r.comments().iter().find(|c| c.id == id).unwrap().clone();
+        assert!(r.remove(id).unwrap() && grew(&r), "remove");
+        assert!(!r.remove(id).unwrap() && !grew(&r), "already gone");
+        r.restore(std::slice::from_ref(&gone)).unwrap();
+        assert!(grew(&r), "restore");
+        assert_eq!(r.remove_all(&[id]).unwrap(), 1);
+        assert!(grew(&r), "remove_all");
+
+        // Another handle's write: each kind of reload, and a mutation that
+        // changes nothing itself but re-reads the file.
+        other.add(Comment::on_file("d", 1..=1, "", "four")).unwrap();
+        assert!(r.reload().unwrap() && grew(&r), "explicit reload");
+        other.add(Comment::on_file("e", 1..=1, "", "five")).unwrap();
+        assert!(r.poll_reload().unwrap() && grew(&r), "poll");
+        other.add(Comment::on_file("f", 1..=1, "", "six")).unwrap();
+        assert!(!r.remove(id).unwrap() && grew(&r), "re-read by a mutation");
+
+        r.clear().unwrap();
+        assert!(grew(&r), "clear");
+        r.clear().unwrap();
+        assert!(!grew(&r), "already empty");
     }
 
     #[cfg(unix)]

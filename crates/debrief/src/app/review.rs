@@ -11,6 +11,7 @@
 //! (no revision, ramble's too) on the new side, and comments on the base
 //! commit's old side.
 
+use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use debrief_review::{Comment, Review, Side};
@@ -21,7 +22,7 @@ use unicode_width::UnicodeWidthChar;
 use super::commit::{RowKind, file_path};
 use super::{App, DiffRow, Mode};
 use crate::session::WORKING;
-use crate::vcs::LineKind;
+use crate::vcs::{CommitDiff, DiffLine, FileDiff, LineKind};
 
 /// The gutter marker.
 pub const MARKER: char = '●';
@@ -126,40 +127,8 @@ impl App {
     /// [`App::row_in`] over `rows`: unified rows (`side` `None`), or one
     /// side by side's, where a comment marks only the side it is on.
     fn row_in_side(&self, rows: &[DiffRow], side: Option<Side>, row: usize, c: &Comment) -> bool {
-        let Some(diff) = self.commit_diff() else {
-            return false;
-        };
-        if side.is_some_and(|s| s != c.side.unwrap_or(Side::New)) {
-            return false;
-        }
-        let Some(r) = rows.get(row) else {
-            return false;
-        };
-        let RowKind::Line(kind) = r.kind else {
-            return false;
-        };
-        let (Some(f), Some(h), Some(l)) = (r.file, r.hunk, r.line) else {
-            return false;
-        };
-        let Some(line) = diff.files[f].hunks.get(h).and_then(|h| h.lines.get(l)) else {
-            return false;
-        };
-        let fd = &diff.files[f];
-        // The side's own path. Old-side comments match only the old
-        // path; new-side ones also the display path older comments use.
-        let path_ok = match c.side {
-            Some(Side::Old) => fd.old_path.as_deref() == Some(c.path.as_str()),
-            _ => fd.new_path.as_deref() == Some(c.path.as_str()) || file_path(fd) == c.path,
-        };
-        if !path_ok {
-            return false;
-        }
-        let n = match (c.side, kind) {
-            (Some(Side::New) | None, LineKind::Added | LineKind::Context) => line.new,
-            (Some(Side::Old), LineKind::Removed | LineKind::Context) => line.old,
-            _ => None,
-        };
-        n.is_some_and(|n| (c.lines.0..=c.lines.1).contains(&n))
+        self.commit_diff()
+            .is_some_and(|diff| row_covers(diff, rows, side, row, c))
     }
 
     /// Whether any of `cs` marks row `row` of `rows` (see
@@ -224,15 +193,54 @@ impl App {
 
     /// Rows `]r` / `[r` stop on: the first marked row of each comment.
     fn review_targets(&self) -> Vec<usize> {
-        let n = self.commit_rows().len();
-        let mut rows: Vec<usize> = self
-            .comments_here()
-            .iter()
-            .filter_map(|c| (0..n).find(|&r| self.row_in(r, c)))
-            .collect();
-        rows.sort_unstable();
-        rows.dedup();
-        rows
+        let Some(diff) = self.commit_diff() else {
+            return Vec::new();
+        };
+        let (rows, side) = (self.commit_rows(), self.split_side());
+        let mut cs = self.comments_here();
+        if let Some(shown) = side {
+            cs.retain(|c| c.side.unwrap_or(Side::New) == shown);
+        }
+        // Scan linearly while cumulative row checks stay within one pass over
+        // the diff (or for tiny batches), then build the index once for the
+        // remaining comments so near-top batches stay O(pos) even on huge diffs.
+        let mut targets = Vec::new();
+        let mut budget = if cs.len() <= SCAN_COMMENTS {
+            usize::MAX
+        } else {
+            rows.len()
+        };
+        let mut index: Option<LineIndex<'_>> = None;
+        for c in cs {
+            if let Some(idx) = &index {
+                if let Some(r) = idx.first_row(c) {
+                    targets.push(r);
+                }
+                continue;
+            }
+            let limit = rows.len().min(budget);
+            let mut found = None;
+            let mut checked = 0;
+            for r in 0..limit {
+                checked += 1;
+                if row_covers(diff, rows, side, r, c) {
+                    found = Some(r);
+                    break;
+                }
+            }
+            budget = budget.saturating_sub(checked);
+            if let Some(r) = found {
+                targets.push(r);
+            } else if limit < rows.len() {
+                let idx = index.insert(LineIndex::new(diff, rows, side));
+                if let Some(r) = idx.first_row(c) {
+                    targets.push(r);
+                }
+            }
+        }
+        targets.sort_unstable();
+        targets.dedup();
+        targets
     }
 
     /// `]r` (true) / `[r`: the next / previous commented row.
@@ -376,6 +384,116 @@ impl App {
     }
 }
 
+/// The file, kind and line of diff row `row`; `None` for any other row.
+fn row_line<'a>(
+    diff: &'a CommitDiff,
+    rows: &[DiffRow],
+    row: usize,
+) -> Option<(&'a FileDiff, LineKind, &'a DiffLine)> {
+    let r = rows.get(row)?;
+    let RowKind::Line(kind) = r.kind else {
+        return None;
+    };
+    let fd = diff.files.get(r.file?)?;
+    Some((fd, kind, fd.hunks.get(r.hunk?)?.lines.get(r.line?)?))
+}
+
+/// The paths a comment on `side` of file `fd` may name. The side's own
+/// path: old-side comments match only the old path; new-side ones also the
+/// display path older comments use.
+fn side_paths(fd: &FileDiff, side: Side) -> [Option<&str>; 2] {
+    match side {
+        Side::Old => [fd.old_path.as_deref(), None],
+        Side::New => [fd.new_path.as_deref(), Some(file_path(fd))],
+    }
+}
+
+/// The number a `kind` line has on `side`, if it is on that side.
+fn side_number(line: &DiffLine, kind: LineKind, side: Side) -> Option<u32> {
+    match (side, kind) {
+        (Side::New, LineKind::Added | LineKind::Context) => line.new,
+        (Side::Old, LineKind::Removed | LineKind::Context) => line.old,
+        _ => None,
+    }
+}
+
+/// Whether diff row `row` of `rows` lies in comment `c` (its file, side and
+/// line). A comment without a side is on the new one. `shown` is the side
+/// `rows` are of, `None` unified.
+fn row_covers(
+    diff: &CommitDiff,
+    rows: &[DiffRow],
+    shown: Option<Side>,
+    row: usize,
+    c: &Comment,
+) -> bool {
+    let side = c.side.unwrap_or(Side::New);
+    if shown.is_some_and(|s| s != side) {
+        return false;
+    }
+    let Some((fd, kind, line)) = row_line(diff, rows, row) else {
+        return false;
+    };
+    side_paths(fd, side).contains(&Some(c.path.as_str()))
+        && side_number(line, kind, side).is_some_and(|n| (c.lines.0..=c.lines.1).contains(&n))
+}
+
+/// Up to this many comments are found by scanning the rows, one at a time,
+/// rather than by building a [`LineIndex`].
+const SCAN_COMMENTS: usize = 8;
+
+/// `(line number, row)` pairs in row order with numbers that never drop.
+type Run = Vec<(u32, usize)>;
+
+/// The rows of one layout by the path, side and line number a comment
+/// names, to find a comment's first row ([`row_covers`]) without a scan.
+struct LineIndex<'a> {
+    /// Usually one run per key; a path two files share (a copy's source)
+    /// starts another.
+    runs: HashMap<(&'a str, bool), Vec<Run>>,
+}
+
+impl<'a> LineIndex<'a> {
+    fn new(diff: &'a CommitDiff, rows: &[DiffRow], shown: Option<Side>) -> Self {
+        let mut runs: HashMap<(&str, bool), Vec<Run>> = HashMap::new();
+        for row in 0..rows.len() {
+            let Some((fd, kind, line)) = row_line(diff, rows, row) else {
+                continue;
+            };
+            for side in [Side::Old, Side::New] {
+                if shown.is_some_and(|s| s != side) {
+                    continue;
+                }
+                let Some(n) = side_number(line, kind, side) else {
+                    continue;
+                };
+                let [a, b] = side_paths(fd, side);
+                for path in [a, b.filter(|&b| a != Some(b))].into_iter().flatten() {
+                    let of = runs.entry((path, side == Side::Old)).or_default();
+                    match of.last_mut() {
+                        Some(run) if run.last().is_some_and(|&(last, _)| last <= n) => {
+                            run.push((n, row));
+                        }
+                        _ => of.push(vec![(n, row)]),
+                    }
+                }
+            }
+        }
+        LineIndex { runs }
+    }
+
+    /// The first row `c` covers: the runs are in row order, so the first
+    /// with a line in its range has it.
+    fn first_row(&self, c: &Comment) -> Option<usize> {
+        let (a, b) = c.lines;
+        let key = (c.path.as_str(), c.side == Some(Side::Old));
+        self.runs.get(&key)?.iter().find_map(|run| {
+            let &(n, row) = run.get(run.partition_point(|&(n, _)| n < a))?;
+            (n <= b).then_some(row)
+        })
+    }
+}
+
 /// The status when `gK` finds no commit message.
 pub const NO_MESSAGE: &str = "No commit message";
 
@@ -442,7 +560,113 @@ fn wrap(text: &str, width: usize) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::wrap;
+    use debrief_review::{Comment, Side};
+
+    use super::{LineIndex, row_covers, wrap};
+    use crate::app::commit::flatten_in;
+    use crate::app::split::flatten_split_in;
+    use crate::vcs::{CommitDiff, DiffLine, FileDiff, Hunk, LineKind};
+
+    /// A file of three hunks from `from` on: context, changes on both
+    /// sides, unequal change blocks, a missing final newline.
+    fn file(old: Option<&str>, new: Option<&str>, from: u32) -> FileDiff {
+        use LineKind::{Added as A, Context as C, Removed as R};
+        let hunks = (0..3)
+            .map(|h| {
+                let (mut o, mut n) = (from + 30 * h, from + 30 * h + h);
+                let kinds = [C, R, R, A, C, A, A, C, R, C];
+                let lines = kinds.iter().filter(|&&k| match (old, new) {
+                    (None, _) => k == A,
+                    (_, None) => k == R,
+                    _ => true,
+                });
+                let mut lines: Vec<DiffLine> = lines
+                    .map(|&kind| {
+                        let line = DiffLine {
+                            kind,
+                            old: (kind != A).then_some(o),
+                            new: (kind != R).then_some(n),
+                            text: "x".into(),
+                            no_newline: false,
+                        };
+                        o += u32::from(kind != A);
+                        n += u32::from(kind != R);
+                        line
+                    })
+                    .collect();
+                lines.last_mut().unwrap().no_newline = h == 2;
+                Hunk {
+                    header: "@@".into(),
+                    old_start: from + 30 * h,
+                    new_start: from + 30 * h + h,
+                    lines,
+                }
+            })
+            .collect();
+        FileDiff {
+            old_path: old.map(str::to_string),
+            new_path: new.map(str::to_string),
+            binary: false,
+            hunks,
+            note: None,
+            mode_change: None,
+            copied: false,
+        }
+    }
+
+    #[test]
+    fn the_line_index_finds_what_a_scan_of_every_layout_finds() {
+        let diff = CommitDiff {
+            message: "subject\n\nbody".into(),
+            files: vec![
+                file(Some("a"), Some("a"), 40),
+                file(Some("old"), Some("new"), 1),
+                file(Some("gone"), None, 1),
+                file(None, Some("added"), 1),
+                // A copy shares its source's old path with `a`'s own
+                // change, at lower numbers: rows and numbers disagree.
+                file(Some("a"), Some("copy"), 1),
+            ],
+        };
+        let paths = ["a", "old", "new", "gone", "added", "copy", "?", "other"];
+        // Every path and side with short ranges everywhere, some long, some
+        // reversed.
+        let mut comments = Vec::new();
+        for path in paths {
+            for side in [None, Some(Side::Old), Some(Side::New)] {
+                for a in 0..=140 {
+                    for len in [0, 2, 45] {
+                        let mut c = Comment::on_file(path, a..=a + len, "", "b");
+                        c.side = side;
+                        comments.push(c);
+                    }
+                }
+                let mut c = Comment::on_file(path, 1..=1, "", "b");
+                c.lines = (50, 40);
+                c.side = side;
+                comments.push(c);
+            }
+        }
+        for order in [[0, 1, 2, 3, 4], [4, 2, 0, 3, 1]] {
+            let (left, right) = flatten_split_in(&diff, &order);
+            let layouts = [
+                (flatten_in(&diff, &order), None),
+                (left, Some(Side::Old)),
+                (right, Some(Side::New)),
+            ];
+            for (rows, shown) in &layouts {
+                let index = LineIndex::new(&diff, rows, *shown);
+                let mut found = 0;
+                for c in &comments {
+                    let scan = (0..rows.len()).find(|&r| row_covers(&diff, rows, *shown, r, c));
+                    let at = (&c.path, c.side, c.lines);
+                    assert_eq!(index.first_row(c), scan, "{shown:?} {order:?} {at:?}");
+                    found += usize::from(scan.is_some());
+                }
+                assert!(found > 100, "{shown:?}: {found}");
+            }
+        }
+    }
 
     #[test]
     fn wrap_breaks_between_words_and_splits_long_ones() {

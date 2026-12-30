@@ -43,7 +43,7 @@ use std::time::Instant;
 use crossterm::event::{KeyEvent, MouseEvent};
 use ratatui::Frame;
 
-use crate::seen::{Seen, Status};
+use crate::seen::{Mark, Seen, Status};
 use crate::vcs::{CommitDiff, CommitInfo, CommitStat, Kind, Vcs, WorkingCopy, WorkingStatus};
 
 pub use clue::{CLUE_DELAY, ClueRow};
@@ -180,16 +180,18 @@ pub enum AppEvent {
         result: Result<Vec<(String, usize)>, String>,
     },
     /// Every commit some merges brought in, to mark seen (opening a merge,
-    /// or the first run's merges in one event). Never stale: commit IDs
-    /// stay valid whatever the log shows now.
+    /// or the first run's merges: one event, or several of up to 100,000
+    /// commits each). Never stale: commit IDs stay valid whatever the log
+    /// shows now.
     BubblesLoaded(Vec<LoadedBubble>),
     /// The editor's cursor is on this line (1-based) of this absolute
     /// path (`--follow`; from the socket listener), at this time.
     EditorAt(PathBuf, usize, Instant),
 }
 
-/// A merge and every commit it brought in, or why they can't be read.
-pub type LoadedBubble = (String, Result<Vec<CommitInfo>, String>);
+/// A merge and the mark of every commit it brought in, or why they can't
+/// be read.
+pub type LoadedBubble = (String, Result<Vec<Mark>, String>);
 
 /// `text` as one prompt line: each line break (`\r\n`, `\n`, `\r`) and
 /// tab becomes a space; other control characters are dropped.

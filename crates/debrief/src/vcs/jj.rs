@@ -24,8 +24,8 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 
 use super::{
-    CommitDiff, CommitInfo, CommitStat, Context as DiffContext, FULL_CONTEXT, Kind, NoSuchBranch,
-    OpenOptions, Vcs, file_stats, parse_unified, run,
+    CommitDiff, CommitInfo, CommitStat, Context as DiffContext, EachBubble, FULL_CONTEXT, Kind,
+    NoSuchBranch, OpenOptions, Vcs, file_stats, parse_unified, run,
 };
 
 const LOG_TEMPLATE: &str = r#"commit_id ++ "\x1f" ++ change_id ++ "\x1f" ++ author.name() ++ "\x1f" ++ author.timestamp().format("%s") ++ "\x1f" ++ description.first_line() ++ "\x1f" ++ parents.map(|c| c.commit_id()).join(" ") ++ "\x1e""#;
@@ -499,15 +499,14 @@ impl Vcs for Jj {
             .collect()
     }
 
-    fn bubbles(&self, merges: &[String], limit: usize) -> Vec<Result<Vec<CommitInfo>>> {
-        let bubbles = super::in_batches(merges, |ids| {
+    fn bubbles(&self, merges: &[String], limit: usize, each: &mut EachBubble) {
+        let given = super::in_batches(merges, |ids| {
             let log = parse_log(&self.batch_log(ids, LOG_TEMPLATE)?)?;
-            Ok(super::bubbles_in(&log, ids, limit))
+            Ok(super::bubbles_in(&log, ids, limit, each))
         });
-        let bubbles = bubbles.into_iter().zip(merges);
-        bubbles
-            .map(|(b, m)| b.map_or_else(|| self.bubble(m, limit), Ok))
-            .collect()
+        for (m, _) in merges.iter().zip(given).filter(|(_, g)| g.is_none()) {
+            each(m, self.bubble(m, limit));
+        }
     }
 
     fn branches(&self) -> Result<Vec<String>> {

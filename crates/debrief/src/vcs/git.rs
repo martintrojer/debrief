@@ -6,9 +6,9 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 
 use super::{
-    CommitDiff, CommitInfo, CommitStat, Context as DiffContext, DiffLine, FULL_CONTEXT, FileDiff,
-    FileStat, Hunk, Kind, LineKind, NoSuchBranch, OpenOptions, Vcs, WorkingCopy, WorkingStatus,
-    parse_unified, run,
+    CommitDiff, CommitInfo, CommitStat, Context as DiffContext, DiffLine, EachBubble, FULL_CONTEXT,
+    FileDiff, FileStat, Hunk, Kind, LineKind, NoSuchBranch, OpenOptions, Vcs, WorkingCopy,
+    WorkingStatus, parse_unified, run,
 };
 
 /// Bytes of an untracked file sniffed for a NUL (binary).
@@ -393,18 +393,17 @@ impl Vcs for Git {
             .collect()
     }
 
-    fn bubbles(&self, merges: &[String], limit: usize) -> Vec<Result<Vec<CommitInfo>>> {
-        let bubbles = super::in_batches(merges, |ids| {
+    fn bubbles(&self, merges: &[String], limit: usize, each: &mut EachBubble) {
+        let given = super::in_batches(merges, |ids| {
             let base = batch_base(ids);
             let mut revs = ids.to_vec();
             revs.push(&base);
             let log = self.log_revs(&revs, None, super::BATCH_COMMITS + 1, &["--topo-order"])?;
-            Ok(super::bubbles_in(&log, ids, limit))
+            Ok(super::bubbles_in(&log, ids, limit, each))
         });
-        let bubbles = bubbles.into_iter().zip(merges);
-        bubbles
-            .map(|(b, m)| b.map_or_else(|| self.bubble(m, limit), Ok))
-            .collect()
+        for (m, _) in merges.iter().zip(given).filter(|(_, g)| g.is_none()) {
+            each(m, self.bubble(m, limit));
+        }
     }
 
     fn branches(&self) -> Result<Vec<String>> {

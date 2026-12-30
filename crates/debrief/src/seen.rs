@@ -2,7 +2,7 @@
 //! changes, the user has looked at. One JSON file per repo root under
 //! `<cache>/seen/`, written by rename. A single writer is assumed.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -29,6 +29,22 @@ struct File {
     root: String,
     commits: BTreeSet<String>,
     changes: BTreeSet<String>,
+}
+
+/// What a seen mark keeps of a commit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Mark {
+    pub commit: String,
+    pub change: Option<String>,
+}
+
+impl From<CommitInfo> for Mark {
+    fn from(c: CommitInfo) -> Mark {
+        Mark {
+            commit: c.commit,
+            change: c.change,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -132,6 +148,26 @@ impl Seen {
                 self.saved = false;
             }
         }
+        self.save()
+    }
+
+    /// [`Seen::mark_all`] of bare marks, moved in rather than copied.
+    pub fn mark_ids(&mut self, marks: impl IntoIterator<Item = Mark>) -> io::Result<()> {
+        for m in marks {
+            if self.data.commits.insert(m.commit) {
+                self.saved = false;
+            }
+            if let Some(ch) = m.change
+                && self.data.changes.insert(ch)
+            {
+                self.saved = false;
+            }
+        }
+        self.save()
+    }
+
+    /// Write `data` unless the file already holds it.
+    fn save(&mut self) -> io::Result<()> {
         if !self.saved {
             self.write()?;
             self.saved = true;
@@ -141,13 +177,19 @@ impl Seen {
     }
 
     /// The watermark: `seen` and their changes are seen, `unseen` and
-    /// their changes are not (`New` again). At most one write.
+    /// their changes are not (`New` again), but a commit or change in both
+    /// (jj: one rewritten) stays seen. One write; none when nothing
+    /// changes.
     pub fn set_watermark(&mut self, seen: &[CommitInfo], unseen: &[CommitInfo]) -> io::Result<()> {
+        // Removing what `mark_all` would only put back is no change.
+        let commits: HashSet<&String> = seen.iter().map(|c| &c.commit).collect();
+        let changes: HashSet<&String> = seen.iter().filter_map(|c| c.change.as_ref()).collect();
         for c in unseen {
-            if self.data.commits.remove(&c.commit) {
+            if !commits.contains(&c.commit) && self.data.commits.remove(&c.commit) {
                 self.saved = false;
             }
             if let Some(ch) = &c.change
+                && !changes.contains(ch)
                 && self.data.changes.remove(ch)
             {
                 self.saved = false;

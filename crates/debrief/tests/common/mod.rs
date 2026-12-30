@@ -757,6 +757,22 @@ pub fn tangled(seed: u64, n: usize) -> Vec<(String, Vec<usize>, Vec<Change>)> {
     log
 }
 
+/// `v`'s bubbles of `merges` (all different), each read exactly once, put
+/// in the order of `merges`.
+#[track_caller]
+pub fn read_bubbles(
+    v: &dyn vcs::Vcs,
+    merges: &[String],
+    limit: usize,
+) -> Vec<anyhow::Result<Vec<vcs::CommitInfo>>> {
+    let mut got = BTreeMap::new();
+    v.bubbles(merges, limit, &mut |m, b| {
+        assert!(got.insert(m.to_string(), b).is_none(), "{m} twice");
+    });
+    assert_eq!(got.len(), merges.len());
+    merges.iter().map(|m| got.remove(m).unwrap()).collect()
+}
+
 /// `v`'s batched sizes and bubbles of `merges` are the ones it reads merge
 /// by merge: the same commits, children before parents.
 #[track_caller]
@@ -768,8 +784,7 @@ pub fn check_batched(v: &dyn vcs::Vcs, merges: &[String]) {
         b
     };
     for limit in [2, 10_000] {
-        let got = v.bubbles(merges, limit);
-        assert_eq!(got.len(), merges.len());
+        let got = read_bubbles(v, merges, limit);
         for (m, got) in merges.iter().zip(got) {
             let got = got.unwrap();
             for (i, c) in got.iter().enumerate() {

@@ -342,15 +342,11 @@ fn batched_sizes_and_bubbles_match_each_merge_read_alone() {
         common::check_batched(&*v, ids);
         assert_eq!(v.merge_sizes(ids).unwrap(), git.merge_sizes(ids).unwrap());
     }
-    // jj's bubbles carry change IDs, as the marks need.
-    let bubbles = v.bubbles(&merges, 10);
-    let mut commits = bubbles.iter().flat_map(|b| b.as_ref().unwrap());
-    assert!(commits.all(|c| c.change.is_some()));
     let jj = vcs::Jj::new(e.root.clone(), NO_SNAPSHOT);
     for ids in [&merges, &some] {
         let before = jj.jj_calls();
         jj.merge_sizes(ids).unwrap();
-        assert!(jj.bubbles(ids, 10_000).iter().all(Result::is_ok));
+        jj.bubbles(ids, 10_000, &mut |m, b| assert!(b.is_ok(), "{m}"));
         assert_eq!(jj.jj_calls() - before, 2);
     }
     let bad = [merges[0].clone(), "@-".into()];

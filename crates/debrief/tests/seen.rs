@@ -182,3 +182,27 @@ fn a_mark_whose_write_failed_is_written_by_the_next_one() {
     s.mark(&b).unwrap();
     assert_eq!(Seen::open(&cache, root).unwrap().status(&b), Status::Seen);
 }
+
+#[test]
+fn a_watermark_that_changes_nothing_writes_nothing() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (cache, root) = (tmp.path().join("cache"), tmp.path());
+    // A jj rewrite: `new` is unseen and shares `old`'s change.
+    let (old, new) = (info("old", Some("c")), info("new", Some("c")));
+    let mut s = Seen::open(&cache, root).unwrap();
+    s.mark(&old).unwrap();
+    let path = s.path().to_path_buf();
+    let mut wrote = |seen: &[&CommitInfo], unseen: &[&CommitInfo]| {
+        let own = |c: &[&CommitInfo]| c.iter().map(|c| (*c).clone()).collect::<Vec<_>>();
+        std::fs::write(&path, "untouched").unwrap();
+        s.set_watermark(&own(seen), &own(unseen)).unwrap();
+        let wrote = std::fs::read(&path).unwrap() != b"untouched";
+        (wrote, s.status(&old), s.status(&new))
+    };
+    use Status::{New, Seen as Marked, Updated};
+    assert_eq!(wrote(&[&old], &[&new]), (false, Marked, Updated));
+    assert_eq!(wrote(&[&old], &[&old, &new]), (false, Marked, Updated));
+    // The commit moves, the change they share stays.
+    assert_eq!(wrote(&[&new], &[&old]), (true, Updated, Marked));
+    assert_eq!(wrote(&[], &[&old]), (true, New, Marked));
+}

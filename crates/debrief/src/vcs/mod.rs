@@ -350,11 +350,14 @@ pub trait Vcs {
     fn merge_sizes(&self, merges: &[String]) -> Result<Vec<usize>> {
         merges.iter().map(|m| self.merge_size(m)).collect()
     }
-    /// [`Vcs::bubble`] of each of `merges`, in order, read as
-    /// [`Vcs::merge_sizes`] reads: the same commits, but a bubble's order
-    /// is only children before parents.
-    fn bubbles(&self, merges: &[String], limit: usize) -> Vec<Result<Vec<CommitInfo>>> {
-        merges.iter().map(|m| self.bubble(m, limit)).collect()
+    /// [`Vcs::bubble`] of each of `merges`, read as [`Vcs::merge_sizes`]
+    /// reads: the same commits, but a bubble's order is only children
+    /// before parents. Each goes to `each` with its merge as soon as it is
+    /// read, in any order, so a caller need not hold them all.
+    fn bubbles(&self, merges: &[String], limit: usize, each: &mut EachBubble) {
+        for m in merges {
+            each(m, self.bubble(m, limit));
+        }
     }
     /// git: [`Vcs::working_status`], `None` unless something under `path`
     /// (when given) is changed or untracked; the count is still the whole
@@ -394,12 +397,15 @@ pub trait Vcs {
     fn stat(&self, commit: &str) -> Result<CommitStat>;
 }
 
+/// Takes a merge and its bubble (see [`Vcs::bubbles`]).
+pub type EachBubble<'a> = dyn FnMut(&str, Result<Vec<CommitInfo>>) + 'a;
+
 /// Merges per batched listing, so the command line stays a sane size.
 const BATCH_MERGES: usize = 200;
 
 /// Commits read per batched listing. Merges spread wider than this (a
 /// path filter on a huge history) are read one by one.
-const BATCH_COMMITS: usize = 100_000;
+pub(crate) const BATCH_COMMITS: usize = 100_000;
 
 /// Read `merges` in batches: `read` lists one batch and answers the merges
 /// it can ([`brought_in`]). The rest are asked again among themselves
@@ -407,7 +413,7 @@ const BATCH_COMMITS: usize = 100_000;
 /// of its own). `None`: the caller reads that merge alone.
 fn in_batches<T>(
     merges: &[String],
-    read: impl Fn(&[&str]) -> Result<Vec<Option<T>>>,
+    mut read: impl FnMut(&[&str]) -> Result<Vec<Option<T>>>,
 ) -> Vec<Option<T>> {
     let mut out: Vec<Option<T>> = merges.iter().map(|_| None).collect();
     for start in (0..merges.len()).step_by(BATCH_MERGES) {
@@ -514,9 +520,16 @@ fn sizes_in(rows: &[(&str, Vec<&str>)], merges: &[&str]) -> Vec<Option<usize>> {
     sizes.map(|(n, known)| known.then_some(n)).collect()
 }
 
-/// The bubbles of `merges` in a listing (see [`brought_in`]). One over
-/// `limit` is `None`: which commits the limit keeps is the backend's order.
-fn bubbles_in(log: &[CommitInfo], merges: &[&str], limit: usize) -> Vec<Option<Vec<CommitInfo>>> {
+/// Give `each` the bubbles of `merges` in a listing (see [`brought_in`]),
+/// copied out one at a time; `None` for those it can't answer. One over
+/// `limit` is among them: which commits the limit keeps is the backend's
+/// order.
+fn bubbles_in(
+    log: &[CommitInfo],
+    merges: &[&str],
+    limit: usize,
+    each: &mut EachBubble,
+) -> Vec<Option<()>> {
     if log.len() > BATCH_COMMITS {
         return vec![None; merges.len()];
     }
@@ -534,10 +547,11 @@ fn bubbles_in(log: &[CommitInfo], merges: &[&str], limit: usize) -> Vec<Option<V
             bubbles[j].push(i);
         }
     });
-    let bubbles = bubbles.into_iter().zip(known);
+    let bubbles = bubbles.into_iter().zip(known).zip(merges);
     bubbles
-        .map(|(b, known)| {
-            (known && b.len() <= limit).then(|| b.into_iter().map(|i| log[i].clone()).collect())
+        .map(|((b, known), m)| {
+            (known && b.len() <= limit)
+                .then(|| each(m, Ok(b.into_iter().map(|i| log[i].clone()).collect())))
         })
         .collect()
 }
@@ -743,6 +757,43 @@ mod tests {
             graph += &format!("c{i} c{}\n", i + 1);
         }
         assert_eq!(sizes(&graph, &["m"]), [None]);
+    }
+
+    #[test]
+    fn a_listing_gives_only_the_bubbles_it_can_answer() {
+        let info = |id: String, parents: &[&str]| CommitInfo {
+            commit: id,
+            change: None,
+            author: String::new(),
+            time: 0,
+            summary: String::new(),
+            parents: parents.iter().map(|p| p.to_string()).collect(),
+        };
+        // m2 brings a, b; m1 brings c.
+        let mut log = vec![
+            info("m2".into(), &["m1", "a"]),
+            info("a".into(), &["b"]),
+            info("b".into(), &["m1"]),
+            info("m1".into(), &["base", "c"]),
+            info("c".into(), &["base"]),
+        ];
+        let bubbles = |log: &[CommitInfo], limit| {
+            let mut got = Vec::new();
+            let given = bubbles_in(log, &["m2", "m1"], limit, &mut |m, b| {
+                let ids: Vec<String> = b.unwrap().into_iter().map(|c| c.commit).collect();
+                got.push(format!("{m}: {}", ids.join(" ")));
+            });
+            (given, got)
+        };
+        let (given, got) = bubbles(&log, 2);
+        assert_eq!(given, [Some(()), Some(())]);
+        assert_eq!(got, ["m2: a b", "m1: c"]);
+        let (given, got) = bubbles(&log, 1);
+        assert_eq!(given, [None, Some(())], "m2's is over the limit");
+        assert_eq!(got, ["m1: c"]);
+        // Over the cap the listing is cut: every merge is read alone.
+        log.extend((0..BATCH_COMMITS).map(|i| info(format!("x{i}"), &[])));
+        assert_eq!(bubbles(&log, 2), (vec![None, None], Vec::new()));
     }
 
     #[test]

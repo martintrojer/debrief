@@ -100,7 +100,9 @@ paging then count matching commits.
   unfiltered run nor this one starts with old commits marked new.
   Folded, it also marks the listed merges' bubbles (`Vcs::bubbles`, one
   `BubblesLoaded` for them all from a worker once the event loop's sender
-  is set), as opening a merge does. A mark that adds nothing writes
+  is set), as opening a merge does. Only commit and change IDs are kept,
+  and past 100,000 commits the worker sends what it has and goes on, so
+  it never holds a huge history whole. A mark that changes nothing writes
   nothing.
 - **Merge sizes and bubbles** of a page are read in one listing: the
   merges' ancestors less those of the last merge's first parent, walked in

@@ -372,7 +372,8 @@ fn batched_sizes_and_bubbles_match_each_merge_read_alone() {
     bad.insert(1, spine.last().unwrap().commit.clone());
     assert!(v.merge_size(&bad[1]).is_err());
     assert!(v.merge_sizes(&bad).is_err());
-    let ok: Vec<bool> = v.bubbles(&bad, 10).iter().map(Result::is_ok).collect();
+    let got = common::read_bubbles(&*v, &bad, 10);
+    let ok: Vec<bool> = got.iter().map(Result::is_ok).collect();
     assert_eq!(ok, [true, false, true, true]);
 }
 

@@ -733,12 +733,39 @@ fn a_bubble_that_cannot_be_read_is_named_and_the_others_are_marked() {
     seen_before(&f.cache, &f.root, &spine(&f.root));
     let mut app = f.app();
     app.event(AppEvent::BubblesLoaded(vec![
-        ("a".repeat(40), Ok(vec![by["x1"].clone()])),
+        ("a".repeat(40), Ok(vec![by["x1"].clone().into()])),
         ("b".repeat(40), Err("gone".into())),
-        ("c".repeat(40), Ok(vec![by["n1"].clone()])),
+        ("c".repeat(40), Ok(vec![by["n1"].clone().into()])),
     ]));
     assert_eq!(not_status(&app, &by, &["x1", "n1"], Status::Seen), NONE);
     assert_eq!(app.status(), "cannot mark bbbbbbbb's commits seen: gone");
+}
+
+#[test]
+fn a_bubble_that_cannot_be_read_does_not_hide_a_failed_seen_write() {
+    let f = fixture();
+    let by = by_summary(&f.root, "HEAD");
+    seen_before(&f.cache, &f.root, &spine(&f.root));
+    let mut app = f.app();
+    // A directory in the temporary file's place fails the write.
+    let block = PathBuf::from(format!("{}.tmp", app.seen().path().display()));
+    std::fs::create_dir(&block).unwrap();
+    let unread = || ("b".repeat(40), Err("gone".to_string()));
+    let write_failed = |app: &App| app.status().starts_with("cannot write seen state: ");
+    app.event(AppEvent::BubblesLoaded(vec![
+        ("a".repeat(40), Ok(vec![by["x1"].clone().into()])),
+        unread(),
+    ]));
+    assert!(write_failed(&app), "{}", app.status());
+    // Nor does one in a later event, while the write still fails.
+    app.event(AppEvent::BubblesLoaded(vec![unread()]));
+    assert!(write_failed(&app), "{}", app.status());
+
+    std::fs::remove_dir(&block).unwrap();
+    app.event(AppEvent::BubblesLoaded(vec![unread()]));
+    assert_eq!(app.status(), "cannot mark bbbbbbbb's commits seen: gone");
+    let saved = Seen::open(&f.cache, &f.root).unwrap();
+    assert_eq!(saved.status(&by["x1"]), Status::Seen, "written after all");
 }
 
 #[test]
